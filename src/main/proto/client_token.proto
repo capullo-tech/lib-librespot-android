@@ -3,8 +3,6 @@ syntax = "proto3";
 package spotify.clienttoken.http.v0;
 
 import "connectivity.proto";
-
-option optimize_for = CODE_SIZE;
 option java_package = "com.spotify.clienttoken.http.v0";
 
 message ClientTokenRequest {

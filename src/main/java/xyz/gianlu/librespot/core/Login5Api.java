@@ -25,6 +25,8 @@ import okhttp3.Request;
 import okhttp3.Response;
 import okhttp3.ResponseBody;
 import org.jetbrains.annotations.NotNull;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import xyz.gianlu.librespot.mercury.MercuryRequests;
 
 import java.io.IOException;
@@ -37,6 +39,7 @@ import static xyz.gianlu.librespot.dealer.ApiClient.protoBody;
  * @author devgianlu
  */
 public final class Login5Api {
+    private static final Logger LOGGER = LoggerFactory.getLogger(Login5Api.class);
     private final Session session;
 
     public Login5Api(@NotNull Session session) {
@@ -110,7 +113,16 @@ public final class Login5Api {
     private Login5.LoginResponse send(@NotNull Login5.LoginRequest msg) throws IOException {
         Request.Builder req = new Request.Builder()
                 .method("POST", protoBody(msg))
+                .header("Accept", "application/x-protobuf")
+                .header("User-Agent", "Spotify/127700358 Linux/0 (librespot-android/" + xyz.gianlu.librespot.Version.versionNumber() + ")")
+                .header("Content-Encoding", "")
                 .url("https://login5.spotify.com/v3/login");
+
+        try {
+            req.header("Client-Token", session.api().getClientToken());
+        } catch (IOException ex) {
+            LOGGER.warn("Failed fetching client-token for login5", ex);
+        }
 
         try (Response resp = session.client().newCall(req.build()).execute()) {
             ResponseBody body = resp.body();
@@ -130,15 +142,12 @@ public final class Login5Api {
 
         Login5.LoginResponse resp = send(req);
         if (resp.hasChallenges()) {
-            Login5.LoginRequest.Builder reqq = solveChallenge(resp);
-            reqq.setClientInfo(req.getClientInfo())
-                    .setAppleSignInCredential(req.getAppleSignInCredential())
-                    .setFacebookAccessToken(req.getFacebookAccessToken())
-                    .setOneTimeToken(req.getOneTimeToken())
-                    .setPhoneNumber(req.getPhoneNumber())
-                    .setStoredCredential(req.getStoredCredential())
-                    .setPassword(req.getPassword());
-            resp = send(reqq.build());
+            Login5.LoginRequest.Builder solved = solveChallenge(resp);
+            Login5.LoginRequest reqq = req.toBuilder()
+                    .setLoginContext(solved.getLoginContext())
+                    .setChallengeSolutions(solved.getChallengeSolutions())
+                    .build();
+            resp = send(reqq);
         }
 
         return resp;

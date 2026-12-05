@@ -4,8 +4,6 @@ package spotify.extendedmetadata.proto;
 
 import "extension_kind.proto";
 import "entity_extension_data.proto";
-
-option optimize_for = CODE_SIZE;
 option java_package = "com.spotify.extendedmetadata";
 
 message ExtensionQuery {

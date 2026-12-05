@@ -1,8 +1,6 @@
 syntax = "proto3";
 
 package spotify.clienttoken.data.v0;
-
-option optimize_for = CODE_SIZE;
 option java_package = "com.spotify.clienttoken.data.v0";
 
 message ConnectivitySdkData {

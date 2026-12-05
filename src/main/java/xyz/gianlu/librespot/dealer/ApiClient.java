@@ -18,7 +18,7 @@ package xyz.gianlu.librespot.dealer;
 
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
-import com.google.protobuf.Message;
+import com.google.protobuf.MessageLite;
 import com.spotify.clienttoken.data.v0.Connectivity;
 import com.spotify.clienttoken.http.v0.ClientToken;
 import com.spotify.connectstate.Connect;
@@ -42,9 +42,6 @@ import xyz.gianlu.librespot.metadata.*;
 import java.io.IOException;
 import java.util.List;
 
-import static com.spotify.canvaz.CanvazOuterClass.EntityCanvazRequest;
-import static com.spotify.canvaz.CanvazOuterClass.EntityCanvazResponse;
-
 /**
  * @author devgianlu
  */
@@ -60,7 +57,7 @@ public final class ApiClient {
     }
 
     @NotNull
-    public static RequestBody protoBody(@NotNull Message msg) {
+    public static RequestBody protoBody(@NotNull MessageLite msg) {
         return new RequestBody() {
             @Override
             public MediaType contentType() {
@@ -76,19 +73,23 @@ public final class ApiClient {
 
     @NotNull
     private Request buildRequest(@NotNull String method, @NotNull String suffix, @Nullable Headers headers, @Nullable RequestBody body) throws IOException, TokenProvider.TokenException {
+        Request.Builder request = new Request.Builder();
+        request.method(method, body);
+        if (headers != null) request.headers(headers);
+        request.addHeader("Authorization", "Bearer " + session.tokens().get());
+        request.addHeader("client-token", getClientToken());
+        request.url(baseUrl + suffix);
+        return request.build();
+    }
+
+    @NotNull
+    public synchronized String getClientToken() throws IOException {
         if (clientToken == null) {
             ClientToken.ClientTokenResponse resp = clientToken();
             clientToken = resp.getGrantedToken().getToken();
             LOGGER.debug("Updated client token: {}", clientToken);
         }
-
-        Request.Builder request = new Request.Builder();
-        request.method(method, body);
-        if (headers != null) request.headers(headers);
-        request.addHeader("Authorization", "Bearer " + session.tokens().get());
-        request.addHeader("client-token", clientToken);
-        request.url(baseUrl + suffix);
-        return request.build();
+        return clientToken;
     }
 
     public void sendAsync(@NotNull String method, @NotNull String suffix, @Nullable Headers headers, @Nullable RequestBody body, @NotNull Callback callback) throws IOException, TokenProvider.TokenException {
@@ -185,17 +186,6 @@ public final class ApiClient {
         checkExtendedMetadataResponse(response);
 
         return Metadata.Show.parseFrom(response.getExtendedMetadata(0).getExtensionData(0).getExtensionData().getValue());
-    }
-
-    @NotNull
-    public EntityCanvazResponse getCanvases(@NotNull EntityCanvazRequest req) throws IOException, TokenProvider.TokenException {
-        try (Response resp = send("POST", "/canvaz-cache/v0/canvases", null, protoBody(req))) {
-            StatusCodeException.checkStatus(resp);
-
-            ResponseBody body;
-            if ((body = resp.body()) == null) throw new IOException();
-            return EntityCanvazResponse.parseFrom(body.byteStream());
-        }
     }
 
     public void checkExtendedMetadataResponse(ExtendedMetadata.BatchedExtensionResponse response) throws IOException {
@@ -337,7 +327,7 @@ public final class ApiClient {
                 .setRequestType(ClientToken.ClientTokenRequestType.REQUEST_CLIENT_DATA_REQUEST)
                 .setClientData(ClientToken.ClientDataRequest.newBuilder()
                         .setClientId(MercuryRequests.KEYMASTER_CLIENT_ID)
-                        .setClientVersion(Version.versionNumber())
+                        .setClientVersion("1.2.52.442")
                         .setConnectivitySdkData(Connectivity.ConnectivitySdkData.newBuilder()
                                 .setDeviceId(session.deviceId())
                                 .setPlatformSpecificData(Connectivity.PlatformSpecificData.newBuilder()
@@ -358,6 +348,7 @@ public final class ApiClient {
         Request.Builder req = new Request.Builder()
                 .url("https://clienttoken.spotify.com/v1/clienttoken")
                 .header("Accept", "application/x-protobuf")
+                .header("User-Agent", "Spotify/127700358 Linux/0 (librespot-android/" + Version.versionNumber() + ")")
                 .header("Content-Encoding", "")
                 .post(protoBody(protoReq));
 

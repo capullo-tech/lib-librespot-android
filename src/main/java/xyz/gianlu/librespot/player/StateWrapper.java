@@ -21,7 +21,6 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.google.protobuf.ByteString;
-import com.google.protobuf.TextFormat;
 import com.spotify.connectstate.Connect;
 import com.spotify.connectstate.Player.*;
 import com.spotify.context.ContextOuterClass.Context;
@@ -69,18 +68,6 @@ import java.util.function.Function;
  */
 public class StateWrapper implements DeviceStateHandler.Listener, DealerClient.MessageListener, Closeable {
     private static final Logger LOGGER = LoggerFactory.getLogger(StateWrapper.class);
-
-    static {
-        try {
-            ProtoUtils.overrideDefaultValue(ContextIndex.getDescriptor().findFieldByName("track"), -1);
-            ProtoUtils.overrideDefaultValue(com.spotify.connectstate.Player.PlayerState.getDescriptor().findFieldByName("position_as_of_timestamp"), -1);
-            ProtoUtils.overrideDefaultValue(ContextPlayerOptions.getDescriptor().findFieldByName("shuffling_context"), "");
-            ProtoUtils.overrideDefaultValue(ContextPlayerOptions.getDescriptor().findFieldByName("repeating_track"), "");
-            ProtoUtils.overrideDefaultValue(ContextPlayerOptions.getDescriptor().findFieldByName("repeating_context"), "");
-        } catch (IllegalAccessException | NoSuchFieldException ex) {
-            LOGGER.warn("Failed changing default value!", ex);
-        }
-    }
 
     private final PlayerState.Builder state;
     private final Session session;
@@ -189,7 +176,9 @@ public class StateWrapper implements DeviceStateHandler.Listener, DealerClient.M
         if (context == null || tracksKeeper == null) return;
 
         boolean old = isShufflingContext();
-        state.getOptionsBuilder().setShufflingContext(value && context.restrictions.can(Action.SHUFFLE));
+        state.setOptions(state.getOptions().toBuilder()
+                .setShufflingContext(value && context.restrictions.can(Action.SHUFFLE))
+                .build());
 
         if (old != isShufflingContext()) tracksKeeper.toggleShuffle(isShufflingContext());
     }
@@ -201,7 +190,9 @@ public class StateWrapper implements DeviceStateHandler.Listener, DealerClient.M
     void setRepeatingContext(boolean value) {
         if (context == null) return;
 
-        state.getOptionsBuilder().setRepeatingContext(value && context.restrictions.can(Action.REPEAT_CONTEXT));
+        state.setOptions(state.getOptions().toBuilder()
+                .setRepeatingContext(value && context.restrictions.can(Action.REPEAT_CONTEXT))
+                .build());
     }
 
     private boolean isRepeatingTrack() {
@@ -211,7 +202,9 @@ public class StateWrapper implements DeviceStateHandler.Listener, DealerClient.M
     void setRepeatingTrack(boolean value) {
         if (context == null) return;
 
-        state.getOptionsBuilder().setRepeatingTrack(value && context.restrictions.can(Action.REPEAT_TRACK));
+        state.setOptions(state.getOptions().toBuilder()
+                .setRepeatingTrack(value && context.restrictions.can(Action.REPEAT_TRACK))
+                .build());
     }
 
     @NotNull
@@ -393,7 +386,7 @@ public class StateWrapper implements DeviceStateHandler.Listener, DealerClient.M
 
         if (track.hasDuration()) tracksKeeper.updateTrackDuration(track.getDuration());
 
-        ProvidedTrack.Builder builder = state.getTrackBuilder();
+        ProvidedTrack.Builder builder = state.getTrack().toBuilder();
         if (track.hasPopularity()) builder.putMetadata("popularity", String.valueOf(track.getPopularity()));
         if (track.hasExplicit()) builder.putMetadata("is_explicit", String.valueOf(track.getExplicit()));
         if (track.hasHasLyrics()) builder.putMetadata("has_lyrics", String.valueOf(track.getHasLyrics()));
@@ -454,7 +447,7 @@ public class StateWrapper implements DeviceStateHandler.Listener, DealerClient.M
 
         if (episode.hasDuration()) tracksKeeper.updateTrackDuration(episode.getDuration());
 
-        ProvidedTrack.Builder builder = state.getTrackBuilder();
+        ProvidedTrack.Builder builder = state.getTrack().toBuilder();
         if (episode.hasExplicit()) builder.putMetadata("is_explicit", String.valueOf(episode.getExplicit()));
         if (episode.hasName()) builder.putMetadata("title", episode.getName());
 
@@ -489,7 +482,11 @@ public class StateWrapper implements DeviceStateHandler.Listener, DealerClient.M
     @NotNull
     String loadContextWithTracks(@NotNull String uri, @NotNull List<ContextTrack> tracks) throws MercuryClient.MercuryException, IOException, AbsSpotifyContext.UnsupportedContextException {
         state.setPlayOrigin(PlayOrigin.newBuilder().build());
-        state.setOptions(ContextPlayerOptions.newBuilder().build());
+        state.setOptions(ContextPlayerOptions.newBuilder()
+                .setRepeatingContext(false)
+                .setShufflingContext(false)
+                .setRepeatingTrack(false)
+                .build());
 
         String sessionId = setContext(uri);
         pages.putFirstPage(tracks, uri);
@@ -503,7 +500,11 @@ public class StateWrapper implements DeviceStateHandler.Listener, DealerClient.M
     @NotNull
     String loadContext(@NotNull String uri) throws MercuryClient.MercuryException, IOException, AbsSpotifyContext.UnsupportedContextException {
         state.setPlayOrigin(PlayOrigin.newBuilder().build());
-        state.setOptions(ContextPlayerOptions.newBuilder().build());
+        state.setOptions(ContextPlayerOptions.newBuilder()
+                .setRepeatingContext(false)
+                .setShufflingContext(false)
+                .setRepeatingTrack(false)
+                .build());
 
         String sessionId = setContext(uri);
         tracksKeeper.initializeStart();
@@ -690,7 +691,7 @@ public class StateWrapper implements DeviceStateHandler.Listener, DealerClient.M
             else if (add.hasFromIndex())
                 tracksKeeper.addToTracks(add.getFromIndex(), add.getItemsList());
             else
-                throw new IllegalArgumentException(TextFormat.shortDebugString(add));
+                throw new IllegalArgumentException(add.toString());
         } finally {
             if (wasShuffled) tracksKeeper.toggleShuffle(true);
         }
@@ -709,7 +710,7 @@ public class StateWrapper implements DeviceStateHandler.Listener, DealerClient.M
 
         try {
             if (rem.hasFromIndex() && rem.hasLength()) tracksKeeper.removeTracks(rem.getFromIndex(), rem.getLength());
-            else throw new IllegalArgumentException(TextFormat.shortDebugString(rem));
+            else throw new IllegalArgumentException(rem.toString());
         } finally {
             if (wasShuffled) tracksKeeper.toggleShuffle(true);
         }
@@ -730,7 +731,7 @@ public class StateWrapper implements DeviceStateHandler.Listener, DealerClient.M
             if (mov.hasFromIndex() && mov.hasToIndex() && mov.hasLength())
                 tracksKeeper.moveTracks(mov.getFromIndex(), mov.getToIndex(), mov.getLength());
             else
-                throw new IllegalArgumentException(TextFormat.shortDebugString(mov));
+                throw new IllegalArgumentException(mov.toString());
         } finally {
             if (wasShuffled) tracksKeeper.toggleShuffle(true);
         }
@@ -755,7 +756,7 @@ public class StateWrapper implements DeviceStateHandler.Listener, DealerClient.M
                             break;
                         case UPDATE_ITEM_ATTRIBUTES:
                         case UPDATE_LIST_ATTRIBUTES:
-                            LOGGER.warn("Unsupported operation: " + TextFormat.shortDebugString(op));
+                            LOGGER.warn("Unsupported operation: " + op);
                             break;
                         default:
                         case KIND_UNKNOWN:
@@ -972,7 +973,7 @@ public class StateWrapper implements DeviceStateHandler.Listener, DealerClient.M
         }
 
         private void shiftCurrentTrackIndex(int delta) {
-            state.getIndexBuilder().setTrack(state.getIndex().getTrack() + delta);
+            state.setIndex(state.getIndex().toBuilder().setTrack(state.getIndex().getTrack() + delta).build());
         }
 
         private void updatePrevNextTracks() {
@@ -994,7 +995,7 @@ public class StateWrapper implements DeviceStateHandler.Listener, DealerClient.M
 
         void updateTrackDuration(int duration) {
             state.setDuration(duration);
-            state.getTrackBuilder().putMetadata("duration", String.valueOf(duration));
+            state.setTrack(state.getTrack().toBuilder().putMetadata("duration", String.valueOf(duration)).build());
             updateMetadataFor(getCurrentTrackIndex(), "duration", String.valueOf(duration));
         }
 
@@ -1093,7 +1094,9 @@ public class StateWrapper implements DeviceStateHandler.Listener, DealerClient.M
                 tracks.set(index, builder.build());
 
                 if (index == getCurrentTrackIndex()) {
-                    ProtoUtils.copyOverMetadata(track, state.getTrackBuilder());
+                    ProvidedTrack.Builder trackBuilder = state.getTrack().toBuilder();
+                    ProtoUtils.copyOverMetadata(track, trackBuilder);
+                    state.setTrack(trackBuilder.build());
                     tracksKeeper.updateLikeDislike();
                 }
             }
@@ -1113,16 +1116,16 @@ public class StateWrapper implements DeviceStateHandler.Listener, DealerClient.M
 
             boolean transformingShuffle = Boolean.parseBoolean(state.getContextMetadataOrDefault("transforming.shuffle", "true"));
             if (context.isFinite() && isShufflingContext() && transformingShuffle) shuffleEntirely();
-            else state.getOptionsBuilder().setShufflingContext(false); // Must do this directly!
+            else state.setOptions(state.getOptions().toBuilder().setShufflingContext(false).build()); // Must do this directly!
 
             setCurrentTrackIndex(0);
             if (!shouldPlay(tracks.get(getCurrentTrackIndex()))) {
                 LOGGER.debug("Cannot play currently selected track, skipping: {}", getCurrentPlayable());
 
                 boolean repeatTrack = isRepeatingTrack();
-                if (repeatTrack) state.getOptionsBuilder().setRepeatingTrack(false);
+                if (repeatTrack) state.setOptions(state.getOptions().toBuilder().setRepeatingTrack(false).build());
                 nextPlayable(false);
-                state.getOptionsBuilder().setRepeatingTrack(repeatTrack);
+                state.setOptions(state.getOptions().toBuilder().setRepeatingTrack(repeatTrack).build());
             }
         }
 
@@ -1175,16 +1178,17 @@ public class StateWrapper implements DeviceStateHandler.Listener, DealerClient.M
                 LOGGER.debug("Cannot play currently selected track, skipping: {}", getCurrentPlayable());
 
                 boolean repeatTrack = isRepeatingTrack();
-                if (repeatTrack) state.getOptionsBuilder().setRepeatingTrack(false);
+                if (repeatTrack) state.setOptions(state.getOptions().toBuilder().setRepeatingTrack(false).build());
                 nextPlayable(false);
-                state.getOptionsBuilder().setRepeatingTrack(repeatTrack);
+                state.setOptions(state.getOptions().toBuilder().setRepeatingTrack(repeatTrack).build());
             }
         }
 
         private void enrichCurrentTrack(@NotNull ContextTrack track) {
             if (isPlayingQueue) {
-                ProvidedTrack.Builder builder = state.getTrackBuilder();
+                ProvidedTrack.Builder builder = state.getTrack().toBuilder();
                 ProtoUtils.enrichTrack(builder, track);
+                state.setTrack(builder.build());
             } else {
                 int index = getCurrentTrackIndex();
                 ContextTrack.Builder current = tracks.get(index).toBuilder();
