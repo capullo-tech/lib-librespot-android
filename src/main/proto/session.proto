@@ -5,8 +5,6 @@ package spotify.player.proto.transfer;
 import "context.proto";
 import "context_player_options.proto";
 import "play_origin.proto";
-
-option optimize_for = CODE_SIZE;
 option java_package = "com.spotify.transfer";
 
 message Session {

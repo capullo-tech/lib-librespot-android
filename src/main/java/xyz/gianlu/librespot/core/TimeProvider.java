@@ -20,13 +20,13 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import okhttp3.Response;
 import okhttp3.ResponseBody;
-import org.apache.commons.net.ntp.NTPUDPClient;
-import org.apache.commons.net.ntp.TimeInfo;
 import org.jetbrains.annotations.NotNull;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
 import java.net.InetAddress;
 import java.net.SocketTimeoutException;
 import java.nio.ByteBuffer;
@@ -77,21 +77,48 @@ public final class TimeProvider {
         }
     }
 
+    private static final long NTP_UNIX_EPOCH_DIFF_SEC = 2_208_988_800L;
+    private static final int NTP_PORT = 123;
+    private static final int NTP_PACKET_SIZE = 48;
+    private static final int NTP_MAX_ATTEMPTS = 2;
+
     private static void updateWithNtp() throws IOException {
-        try {
-            synchronized (offset) {
-                NTPUDPClient client = new NTPUDPClient();
-                client.open();
-                client.setSoTimeout((int) TimeUnit.SECONDS.toMillis(10));
-                TimeInfo info = client.getTime(InetAddress.getByName("time.google.com"));
-                info.computeDetails();
-                Long offsetValue = info.getOffset();
-                LOGGER.debug("Loaded time offset from NTP: {}ms", offsetValue);
-                offset.set(offsetValue == null ? 0 : offsetValue);
+        synchronized (offset) {
+            InetAddress address = InetAddress.getByName("time.google.com");
+            IOException lastEx = null;
+            for (int attempt = 0; attempt < NTP_MAX_ATTEMPTS; attempt++) {
+                try (DatagramSocket socket = new DatagramSocket()) {
+                    socket.setSoTimeout((int) TimeUnit.SECONDS.toMillis(3));
+                    byte[] buffer = new byte[NTP_PACKET_SIZE];
+                    buffer[0] = 0x1B; // LI=0, VN=3, Mode=3 (client)
+
+                    DatagramPacket request = new DatagramPacket(buffer, buffer.length, address, NTP_PORT);
+                    DatagramPacket response = new DatagramPacket(buffer, buffer.length);
+                    long t0 = System.currentTimeMillis();
+                    socket.send(request);
+                    socket.receive(response);
+                    long t1 = System.currentTimeMillis();
+
+                    long seconds = readUnsigned32(buffer, 40);
+                    long fraction = readUnsigned32(buffer, 44);
+                    long serverTimeMs = (seconds - NTP_UNIX_EPOCH_DIFF_SEC) * 1000L + (fraction * 1000L) / 0x100000000L;
+                    long offsetValue = serverTimeMs - (t0 + (t1 - t0) / 2);
+                    LOGGER.debug("Loaded time offset from NTP: {}ms", offsetValue);
+                    offset.set(offsetValue);
+                    return;
+                } catch (SocketTimeoutException ex) {
+                    lastEx = ex;
+                }
             }
-        } catch (SocketTimeoutException ex) {
-            updateWithNtp();
+            if (lastEx != null) throw lastEx;
         }
+    }
+
+    private static long readUnsigned32(byte[] buf, int off) {
+        return ((buf[off] & 0xFFL) << 24)
+                | ((buf[off + 1] & 0xFFL) << 16)
+                | ((buf[off + 2] & 0xFFL) << 8)
+                | (buf[off + 3] & 0xFFL);
     }
 
     private static void updateMelody(@NotNull Session session) {

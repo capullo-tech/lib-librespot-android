@@ -16,10 +16,8 @@
 
 package xyz.gianlu.librespot.mercury;
 
-import com.google.gson.JsonElement;
-import com.google.gson.JsonObject;
 import com.google.protobuf.InvalidProtocolBufferException;
-import com.google.protobuf.Message;
+import com.google.protobuf.MessageLite;
 import com.spotify.Mercury;
 import com.spotify.Pubsub;
 import org.jetbrains.annotations.NotNull;
@@ -27,7 +25,6 @@ import org.jetbrains.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import xyz.gianlu.librespot.common.BytesArrayList;
-import xyz.gianlu.librespot.common.ProtobufToJson;
 import xyz.gianlu.librespot.common.Utils;
 import xyz.gianlu.librespot.core.PacketsReceiver;
 import xyz.gianlu.librespot.core.Session;
@@ -118,7 +115,7 @@ public final class MercuryClient implements PacketsReceiver, Closeable {
         }
     }
 
-    public <P extends Message> void send(@NotNull ProtobufMercuryRequest<P> request, @NotNull ProtoCallback<P> callback) {
+    public <P extends MessageLite> void send(@NotNull ProtobufMercuryRequest<P> request, @NotNull ProtoCallback<P> callback) {
         try {
             send(request.request, resp -> {
                 if (resp.statusCode >= 200 && resp.statusCode < 300) {
@@ -278,7 +275,7 @@ public final class MercuryClient implements PacketsReceiver, Closeable {
         void exception(@NotNull Exception ex);
     }
 
-    public interface ProtoCallback<M extends Message> {
+    public interface ProtoCallback<M extends MessageLite> {
         void response(@NotNull ProtoWrapperResponse<M> proto);
 
         void exception(@NotNull Exception ex);
@@ -308,9 +305,8 @@ public final class MercuryClient implements PacketsReceiver, Closeable {
         }
     }
 
-    public static class ProtoWrapperResponse<P extends Message> {
+    public static class ProtoWrapperResponse<P extends MessageLite> {
         private final P proto;
-        private JsonElement json;
 
         ProtoWrapperResponse(@NotNull P proto) {
             this.proto = proto;
@@ -319,12 +315,6 @@ public final class MercuryClient implements PacketsReceiver, Closeable {
         @NotNull
         public P proto() {
             return proto;
-        }
-
-        @NotNull
-        public JsonObject json() {
-            if (json == null) json = ProtobufToJson.convert(proto);
-            return json.getAsJsonObject();
         }
     }
 

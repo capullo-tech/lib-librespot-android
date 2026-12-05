@@ -1,8 +1,6 @@
 syntax = "proto3";
 
 package connectstate;
-
-option optimize_for = CODE_SIZE;
 option java_package = "com.spotify.connectstate";
 
 message PlayerState {
@@ -15,7 +13,7 @@ message PlayerState {
     ProvidedTrack track = 7;
     string playback_id = 8;
     double playback_speed = 9;
-    int64 position_as_of_timestamp = 10;
+    optional int64 position_as_of_timestamp = 10;
     int64 duration = 11;
     bool is_playing = 12;
     bool is_paused = 13;
@@ -53,7 +51,7 @@ message ProvidedTrack {
 
 message ContextIndex {
     uint32 page = 1;
-    uint32 track = 2;
+    optional uint32 track = 2;
 }
 
 message Restrictions {
@@ -93,9 +91,9 @@ message PlayOrigin {
 }
 
 message ContextPlayerOptions {
-    bool shuffling_context = 1;
-    bool repeating_context = 2;
-    bool repeating_track = 3;
+    optional bool shuffling_context = 1;
+    optional bool repeating_context = 2;
+    optional bool repeating_track = 3;
 }
 
 message Suppressions {

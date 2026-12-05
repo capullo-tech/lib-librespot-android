@@ -32,7 +32,7 @@ public class Version {
         String version = pkg.getImplementationVersion();
         if (version == null) version = pkg.getSpecificationVersion();
         if (version != null) VERSION = version;
-        else VERSION = "0.0.0";
+        else VERSION = "0.3.0";
     }
 
     @NotNull
@@ -69,7 +69,7 @@ public class Version {
                 .setProduct(Product.PRODUCT_CLIENT)
                 .addProductFlags(ProductFlags.PRODUCT_FLAG_NONE)
                 .setPlatform(Version.platform())
-                .setVersion(117300517)
+                .setVersion(127700358)
                 .build();
     }
 }

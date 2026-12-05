@@ -20,7 +20,6 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.protobuf.InvalidProtocolBufferException;
-import com.google.protobuf.TextFormat;
 import com.spotify.connectstate.Connect;
 import com.spotify.connectstate.Player;
 import com.spotify.context.ContextTrackOuterClass.ContextTrack;
@@ -52,14 +51,6 @@ import java.util.concurrent.RejectedExecutionException;
  */
 public final class DeviceStateHandler implements Closeable, DealerClient.MessageListener, DealerClient.RequestListener {
     private static final Logger LOGGER = LoggerFactory.getLogger(DeviceStateHandler.class);
-
-    static {
-        try {
-            ProtoUtils.overrideDefaultValue(Connect.PutStateRequest.getDescriptor().findFieldByName("has_been_playing_for_ms"), -1);
-        } catch (IllegalAccessException | NoSuchFieldException ex) {
-            LOGGER.warn("Failed changing default value!", ex);
-        }
-    }
 
     private final Session session;
     private final Connect.DeviceInfo.Builder deviceInfo;
@@ -169,7 +160,7 @@ public final class DeviceStateHandler implements Closeable, DealerClient.Message
 
             long now = TimeProvider.currentTimeMillis();
             if (LOGGER.isTraceEnabled())
-                LOGGER.trace("Received cluster update at {}: {}", now, TextFormat.shortDebugString(update));
+                LOGGER.trace("Received cluster update at {}: {}", now, update);
 
             long ts = update.getCluster().getTimestamp() - 3000; // Workaround
             if (!session.deviceId().equals(update.getCluster().getActiveDeviceId()) && isActive() && now > startedPlayingAt() && ts > startedPlayingAt())
@@ -234,9 +225,10 @@ public final class DeviceStateHandler implements Closeable, DealerClient.Message
 
         putState.setPutStateReason(reason)
                 .setClientSideTimestamp(timestamp)
-                .getDeviceBuilder()
-                .setDeviceInfo(deviceInfo)
-                .setPlayerState(state);
+                .setDevice(putState.getDevice().toBuilder()
+                        .setDeviceInfo(deviceInfo)
+                        .setPlayerState(state)
+                        .build());
 
         try {
             putStateWorker.submit(putState.build());
@@ -279,7 +271,7 @@ public final class DeviceStateHandler implements Closeable, DealerClient.Message
             session.api().putConnectState(connectionId, req);
             if (LOGGER.isTraceEnabled()) {
                 LOGGER.info("Put state. {ts: {}, connId: {}, reason: {}, request: {}}", req.getClientSideTimestamp(),
-                        Utils.truncateMiddle(connectionId, 10), req.getPutStateReason(), TextFormat.shortDebugString(putState));
+                        Utils.truncateMiddle(connectionId, 10), req.getPutStateReason(), req);
             } else {
                 LOGGER.info("Put state. {ts: {}, connId: {}, reason: {}}", req.getClientSideTimestamp(),
                         Utils.truncateMiddle(connectionId, 10), req.getPutStateReason());

@@ -123,7 +123,6 @@ public final class Session implements Closeable {
     private CacheManager cacheManager;
     private DealerClient dealer;
     private ApiClient api;
-    private SearchManager search;
     private PlayableContentFeeder contentFeeder;
     private EventService eventService;
     private String countryCode = null;
@@ -171,9 +170,16 @@ public final class Session implements Closeable {
 
         builder.addInterceptor(chain -> {
             Request original = chain.request();
-            RequestBody body;
-            if ((body = original.body()) == null || original.header("Content-Encoding") != null)
+            RequestBody body = original.body();
+            if (body == null)
                 return chain.proceed(original);
+
+            String contentEncoding = original.header("Content-Encoding");
+            if (contentEncoding != null) {
+                if (contentEncoding.isEmpty())
+                    return chain.proceed(original.newBuilder().removeHeader("Content-Encoding").build());
+                return chain.proceed(original);
+            }
 
             Request compressedRequest = original.newBuilder()
                     .header("Content-Encoding", "gzip")
@@ -356,7 +362,6 @@ public final class Session implements Closeable {
             contentFeeder = new PlayableContentFeeder(this);
             cacheManager = new CacheManager(inner.conf);
             dealer = new DealerClient(this);
-            search = new SearchManager(this);
             eventService = new EventService(this);
 
             authLock.set(false);
@@ -640,13 +645,6 @@ public final class Session implements Closeable {
         waitAuthLock();
         if (contentFeeder == null) throw new IllegalStateException("Session isn't authenticated!");
         return contentFeeder;
-    }
-
-    @NotNull
-    public SearchManager search() {
-        waitAuthLock();
-        if (search == null) throw new IllegalStateException("Session isn't authenticated!");
-        return search;
     }
 
     @NotNull
@@ -998,34 +996,6 @@ public final class Session implements Closeable {
                         .setUsername(obj.get("username").getAsString())
                         .setAuthData(ByteString.copyFrom(Utils.fromBase64(obj.get("credentials").getAsString())))
                         .build();
-            }
-
-            return this;
-        }
-
-        /**
-         * Authenticates via OAuth flow, will prompt to open a link in the browser. This locks until completion.
-         */
-        public Builder oauth() throws IOException {
-            if (conf.storeCredentials && conf.storedCredentialsFile.exists())
-                return stored();
-
-            try (OAuth oauth = new OAuth(KEYMASTER_CLIENT_ID, "http://127.0.0.1:5588/login")) {
-                loginCredentials = oauth.flow();
-            } catch (InterruptedException ignored) {
-            }
-
-            return this;
-        }
-
-        /**
-         * Authenticates with your Facebook account, will prompt to open a link in the browser. This locks until completion.
-         */
-        @NotNull
-        public Builder facebook() throws IOException {
-            try (FacebookAuthenticator authenticator = new FacebookAuthenticator()) {
-                loginCredentials = authenticator.lockUntilCredentials();
-            } catch (InterruptedException ignored) {
             }
 
             return this;
