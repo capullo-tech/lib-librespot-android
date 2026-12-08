@@ -135,10 +135,9 @@ public final class Session implements Closeable {
         this.keys = new DiffieHellman(inner.random);
         this.client = createClient(inner.conf);
         this.apResolver = new ApResolver(client);
-        String addr = apResolver.getRandomAccesspoint();
-        this.conn = ConnectionHolder.create(addr, inner.conf);
+        this.conn = ConnectionHolder.create(apResolver.getAccesspoints(), inner.conf);
 
-        LOGGER.info("Created new session! {deviceId: {}, ap: {}, proxy: {}} ", inner.deviceId, addr, inner.conf.proxyEnabled);
+        LOGGER.info("Created new session! {deviceId: {}, ap: {}, proxy: {}} ", inner.deviceId, conn.address, inner.conf.proxyEnabled);
     }
 
     @NotNull
@@ -728,7 +727,7 @@ public final class Session implements Closeable {
 
             apResolver.refreshPool();
 
-            conn = ConnectionHolder.create(apResolver.getRandomAccesspoint(), inner.conf);
+            conn = ConnectionHolder.create(apResolver.getAccesspoints(), inner.conf);
             connect();
             authenticatePartial(Authentication.LoginCredentials.newBuilder()
                     .setUsername(apWelcome.getCanonicalUsername())
@@ -1263,14 +1262,40 @@ public final class Session implements Closeable {
     }
 
     private static class ConnectionHolder {
+        private static final int AP_CONNECT_TIMEOUT_MS = 5_000;
+        final String address;
         final Socket socket;
         final DataInputStream in;
         final DataOutputStream out;
 
         private ConnectionHolder(@NotNull Socket socket) throws IOException {
+            this.address = socket.getInetAddress() + ":" + socket.getPort();
             this.socket = socket;
             this.in = new DataInputStream(socket.getInputStream());
             this.out = new DataOutputStream(socket.getOutputStream());
+        }
+
+        /**
+         * Tries each access point in order and returns the first connection that succeeds. Spotify's APs refuse
+         * (TCP reset) a fraction of connections, so a single attempt makes session creation and reconnection fail
+         * at random.
+         */
+        @NotNull
+        static ConnectionHolder create(@NotNull List<String> addrs, @NotNull Configuration conf) throws IOException {
+            IOException failure = null;
+            for (String addr : addrs) {
+                try {
+                    ConnectionHolder holder = create(addr, conf);
+                    if (failure != null) LOGGER.info("Connected to access point {} after earlier failures.", addr);
+                    return holder;
+                } catch (IOException ex) {
+                    LOGGER.warn("Failed connecting to access point {}: {}", addr, ex.toString());
+                    if (failure == null) failure = ex;
+                    else failure.addSuppressed(ex);
+                }
+            }
+
+            throw failure != null ? failure : new IOException("No access points available");
         }
 
         @NotNull
@@ -1278,8 +1303,17 @@ public final class Session implements Closeable {
             String[] split = addr.split(":");
             String apAddr = split[0];
             int apPort = Integer.parseInt(split[1]);
-            if (!conf.proxyEnabled || conf.proxyType == Proxy.Type.DIRECT)
-                return new ConnectionHolder(new Socket(apAddr, apPort));
+            if (!conf.proxyEnabled || conf.proxyType == Proxy.Type.DIRECT) {
+                Socket socket = new Socket();
+                try {
+                    socket.connect(new InetSocketAddress(apAddr, apPort), AP_CONNECT_TIMEOUT_MS);
+                } catch (IOException ex) {
+                    socket.close();
+                    throw ex;
+                }
+
+                return new ConnectionHolder(socket);
+            }
 
             switch (conf.proxyType) {
                 case HTTP:

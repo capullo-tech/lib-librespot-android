@@ -30,6 +30,7 @@ import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -134,5 +135,24 @@ public final class ApResolver {
     @NotNull
     public String getRandomAccesspoint() {
         return getRandomOf("accesspoint");
+    }
+
+    /**
+     * @return Every access point in the pool, in random order, so callers can fall back to the next one when a
+     * connection is refused (Spotify's APs reset a fraction of incoming connections).
+     */
+    @NotNull
+    public List<String> getAccesspoints() {
+        waitForPool();
+
+        List<String> urls;
+        synchronized (pool) {
+            List<String> aps = pool.get("accesspoint");
+            if (aps == null || aps.isEmpty()) throw new IllegalStateException();
+            urls = new ArrayList<>(aps);
+        }
+
+        Collections.shuffle(urls, ThreadLocalRandom.current());
+        return urls;
     }
 }
