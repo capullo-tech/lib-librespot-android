@@ -134,10 +134,27 @@ public final class Session implements Closeable {
         this.inner = inner;
         this.keys = new DiffieHellman(inner.random);
         this.client = createClient(inner.conf);
-        this.apResolver = new ApResolver(client);
-        this.conn = ConnectionHolder.create(apResolver.getAccesspoints(), inner.conf);
+        try {
+            this.apResolver = new ApResolver(client);
+            this.conn = ConnectionHolder.create(apResolver.getAccesspoints(), inner.conf);
+        } catch (IOException | RuntimeException ex) {
+            shutdownClient(client);
+            throw ex;
+        }
 
         LOGGER.info("Created new session! {deviceId: {}, ap: {}, proxy: {}} ", inner.deviceId, conn.address, inner.conf.proxyEnabled);
+    }
+
+    private static void shutdownClient(@NotNull OkHttpClient client) {
+        client.dispatcher().executorService().shutdownNow();
+        client.connectionPool().evictAll();
+    }
+
+    private static void closeQuietly(@NotNull Socket socket) {
+        try {
+            socket.close();
+        } catch (IOException ignored) {
+        }
     }
 
     @NotNull
@@ -504,8 +521,7 @@ public final class Session implements Closeable {
             receiver = null;
         }
 
-        client.dispatcher().executorService().shutdownNow();
-        client.connectionPool().evictAll();
+        shutdownClient(client);
 
         if (conn != null) {
             conn.socket.close();
@@ -744,7 +760,12 @@ public final class Session implements Closeable {
             if (closing)
                 return;
 
-            conn = null;
+            if (conn != null) {
+                if (receiver != null) receiver.stop();
+                closeQuietly(conn.socket);
+                conn = null;
+            }
+
             LOGGER.error("Failed reconnecting, retrying in 10 seconds...", ex);
 
             try {
@@ -1045,9 +1066,21 @@ public final class Session implements Closeable {
             TimeProvider.init(conf);
 
             Session session = new Session(new Inner(deviceType, deviceName, deviceId, preferredLocale, conf));
-            session.connect();
-            session.authenticate(loginCredentials);
-            session.api().setClientToken(clientToken);
+            try {
+                session.connect();
+                session.authenticate(loginCredentials);
+                session.api().setClientToken(clientToken);
+            } catch (Exception ex) {
+                // Otherwise the socket, the OkHttp client and any receiver thread outlive the failed attempt
+                try {
+                    session.close();
+                } catch (IOException | RuntimeException closeEx) {
+                    ex.addSuppressed(closeEx);
+                }
+
+                throw ex;
+            }
+
             return session;
         }
     }
@@ -1308,7 +1341,7 @@ public final class Session implements Closeable {
                 try {
                     socket.connect(new InetSocketAddress(apAddr, apPort), AP_CONNECT_TIMEOUT_MS);
                 } catch (IOException ex) {
-                    socket.close();
+                    closeQuietly(socket);
                     throw ex;
                 }
 
@@ -1323,22 +1356,27 @@ public final class Session implements Closeable {
                     } else {
                         sock = new Socket(conf.proxyAddress, conf.proxyPort);
                     }
-                    OutputStream out = sock.getOutputStream();
-                    DataInputStream in = new DataInputStream(sock.getInputStream());
+                    try {
+                        OutputStream out = sock.getOutputStream();
+                        DataInputStream in = new DataInputStream(sock.getInputStream());
 
-                    out.write(String.format("CONNECT %s:%d HTTP/1.0\n", apAddr, apPort).getBytes());
-                    if (conf.proxyAuth)
-                        out.write(String.format("Proxy-Authorization: %s\n", Credentials.basic(conf.proxyUsername, conf.proxyPassword)).getBytes());
+                        out.write(String.format("CONNECT %s:%d HTTP/1.0\n", apAddr, apPort).getBytes());
+                        if (conf.proxyAuth)
+                            out.write(String.format("Proxy-Authorization: %s\n", Credentials.basic(conf.proxyUsername, conf.proxyPassword)).getBytes());
 
-                    out.write('\n');
-                    out.flush();
+                        out.write('\n');
+                        out.flush();
 
-                    String sl = Utils.readLine(in);
-                    if (!sl.contains("200")) throw new IOException("Failed connecting: " + sl);
+                        String sl = Utils.readLine(in);
+                        if (!sl.contains("200")) throw new IOException("Failed connecting: " + sl);
 
-                    //noinspection StatementWithEmptyBody
-                    while (!Utils.readLine(in).isEmpty()) {
-                        // Read all headers
+                        //noinspection StatementWithEmptyBody
+                        while (!Utils.readLine(in).isEmpty()) {
+                            // Read all headers
+                        }
+                    } catch (IOException ex) {
+                        closeQuietly(sock);
+                        throw ex;
                     }
 
                     LOGGER.info(String.format("Successfully connected to the %s proxy.", conf.proxySSL ? "HTTPS" : "HTTP"));
@@ -1361,7 +1399,12 @@ public final class Session implements Closeable {
 
                     Proxy proxy = new Proxy(conf.proxyType, new InetSocketAddress(conf.proxyAddress, conf.proxyPort));
                     Socket proxySocket = new Socket(proxy);
-                    proxySocket.connect(new InetSocketAddress(apAddr, apPort));
+                    try {
+                        proxySocket.connect(new InetSocketAddress(apAddr, apPort), AP_CONNECT_TIMEOUT_MS);
+                    } catch (IOException ex) {
+                        closeQuietly(proxySocket);
+                        throw ex;
+                    }
                     LOGGER.info("Successfully connected to the SOCKS proxy.");
                     return new ConnectionHolder(proxySocket);
                 default:
