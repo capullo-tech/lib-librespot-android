@@ -78,6 +78,11 @@ import static xyz.gianlu.librespot.mercury.MercuryRequests.KEYMASTER_CLIENT_ID;
  */
 public final class Session implements Closeable {
     private static final Logger LOGGER = LoggerFactory.getLogger(Session.class);
+    /**
+     * Read timeout for the AP handshake and login. Without it a half-open socket blocks
+     * {@link #authenticatePartial} (and every caller waiting on {@link #authLock}) until the OS gives up.
+     */
+    private static final int HANDSHAKE_READ_TIMEOUT_MS = 15_000;
     private static final byte[] serverKey = new byte[]{
             (byte) 0xac, (byte) 0xe0, (byte) 0x46, (byte) 0x0b, (byte) 0xff, (byte) 0xc2, (byte) 0x30, (byte) 0xaf, (byte) 0xf4, (byte) 0x6b, (byte) 0xfe, (byte) 0xc3,
             (byte) 0xbf, (byte) 0xbf, (byte) 0x86, (byte) 0x3d, (byte) 0xa1, (byte) 0x91, (byte) 0xc6, (byte) 0xcc, (byte) 0x33, (byte) 0x6c, (byte) 0x93, (byte) 0xa1,
@@ -237,6 +242,7 @@ public final class Session implements Closeable {
     }
 
     private void connect() throws IOException, GeneralSecurityException, SpotifyAuthenticationException {
+        conn.socket.setSoTimeout(HANDSHAKE_READ_TIMEOUT_MS);
         Accumulator acc = new Accumulator();
 
         // Send ClientHello
@@ -344,7 +350,7 @@ public final class Session implements Closeable {
             }
         } catch (SocketTimeoutException ignored) {
         } finally {
-            conn.socket.setSoTimeout(0);
+            conn.socket.setSoTimeout(HANDSHAKE_READ_TIMEOUT_MS);
         }
 
         synchronized (authLock) {
@@ -439,6 +445,7 @@ public final class Session implements Closeable {
         sendUnchecked(Packet.Type.Login, clientResponseEncrypted.toByteArray());
 
         Packet packet = cipherPair.receiveEncoded(conn.in);
+        conn.socket.setSoTimeout(0); // Receiver relies on blocking reads; liveness is handled by the ping timer
         if (packet.is(Packet.Type.APWelcome)) {
             apWelcome = Authentication.APWelcome.parseFrom(packet.payload);
 
@@ -1168,7 +1175,8 @@ public final class Session implements Closeable {
             private boolean retryOnChunkError;
 
             // Network
-            private int connectionTimeout;
+            // Grace period (in seconds) beyond Spotify's 2-minute ping interval before declaring a timeout.
+            private int connectionTimeout = 10;
 
             public Builder() {
             }
