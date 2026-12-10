@@ -233,7 +233,8 @@ public class PlayerSession implements Closeable, PlayerQueueEntry.Listener {
         lastPlayPos = pos;
         lastPlayReason = reason;
 
-        if (!advanceTo(playable)) {
+        boolean preloaded = advanceTo(playable);
+        if (!preloaded) {
             add(playable, false);
             queue.advance();
         }
@@ -281,6 +282,10 @@ public class PlayerSession implements Closeable, PlayerQueueEntry.Listener {
 
         head.setOutput(out);
         LOGGER.debug("{} has been added to the output. {sessionId: {}, pos: {}, reason: {}}", head, sessionId, pos, reason);
+
+        // startedLoading() is only forwarded for the head, so an entry that began preloading as "next"
+        // and is still loading now that it became the head would otherwise never report it.
+        if (preloaded && head.metadata() == null) listener.startedLoading();
         return new PlayerSession.EntryWithPos(head, pos);
     }
 
