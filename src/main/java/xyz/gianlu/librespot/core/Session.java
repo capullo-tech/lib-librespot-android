@@ -1175,7 +1175,8 @@ public final class Session implements Closeable {
             private boolean retryOnChunkError;
 
             // Network
-            private int connectionTimeout;
+            // Grace period (in seconds) beyond Spotify's 2-minute ping interval before declaring a timeout.
+            private int connectionTimeout = 10;
 
             public Builder() {
             }

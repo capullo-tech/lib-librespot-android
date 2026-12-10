@@ -33,6 +33,7 @@ import org.jetbrains.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import xyz.gianlu.librespot.Version;
+import xyz.gianlu.librespot.common.Utils;
 import xyz.gianlu.librespot.core.Session;
 import xyz.gianlu.librespot.core.TokenProvider;
 import xyz.gianlu.librespot.json.StationsWrapper;
@@ -87,7 +88,7 @@ public final class ApiClient {
         if (clientToken == null) {
             ClientToken.ClientTokenResponse resp = clientToken();
             clientToken = resp.getGrantedToken().getToken();
-            LOGGER.debug("Updated client token: {}", clientToken);
+            LOGGER.debug("Updated client token: {}", Utils.truncateMiddle(clientToken, 12));
         }
         return clientToken;
     }
