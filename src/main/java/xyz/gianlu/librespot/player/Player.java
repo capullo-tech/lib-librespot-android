@@ -279,7 +279,8 @@ public class Player implements Closeable {
 
     public void notifyAboutUpdatedQueue() {
         ArrayList<ContextTrack> tracks = new ArrayList<>(state.getPrevTracks());
-        tracks.add(state.getCurrentTrack());
+        ContextTrack current = state.getCurrentTrack();
+        if (current != null) tracks.add(current);
         tracks.addAll(state.getNextTracks(true));
         events.queueChanged(tracks);
     }
