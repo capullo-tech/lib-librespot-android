@@ -76,7 +76,7 @@ public class StateWrapper implements DeviceStateHandler.Listener, DealerClient.M
     private final DeviceStateHandler device;
     private AbsSpotifyContext context;
     private PagesLoader pages;
-    private TracksKeeper tracksKeeper;
+    private volatile TracksKeeper tracksKeeper;
     private Future<?> volumeChangedFuture = null;
 
     StateWrapper(@NotNull Session session, @NotNull Player player, @NotNull PlayerConfiguration conf) {
@@ -657,19 +657,24 @@ public class StateWrapper implements DeviceStateHandler.Listener, DealerClient.M
 
     @NotNull
     Optional<Map<String, String>> metadataFor(@NotNull PlayableId id) {
-        if (tracksKeeper == null) return Optional.empty();
+        TracksKeeper tk = this.tracksKeeper;
+        if (tk == null) return Optional.empty();
 
-        ContextTrack current = getCurrentTrack();
-        if (current != null && id.matches(current))
-            return Optional.of(current.getMetadataMap());
+        synchronized (tk) {
+            ContextTrack current = getCurrentTrack();
+            if (current != null && id.matches(current))
+                return Optional.of(current.getMetadataMap());
 
-        int index = PlayableId.indexOfTrack(tracksKeeper.tracks, id);
-        if (index == -1) {
-            index = PlayableId.indexOfTrack(tracksKeeper.queue, id);
-            if (index == -1) return Optional.empty();
+            int index = PlayableId.indexOfTrack(tk.tracks, id);
+            if (index != -1)
+                return Optional.of(tk.tracks.get(index).getMetadataMap());
+
+            index = PlayableId.indexOfTrack(tk.queue, id);
+            if (index != -1)
+                return Optional.of(tk.queue.get(index).getMetadataMap());
+
+            return Optional.empty();
         }
-
-        return Optional.of(tracksKeeper.tracks.get(index).getMetadataMap());
     }
 
     /**
@@ -831,35 +836,47 @@ public class StateWrapper implements DeviceStateHandler.Listener, DealerClient.M
 
     @NotNull
     public List<ContextTrack> getNextTracks(boolean withQueue) {
-        if (tracksKeeper == null) return Collections.emptyList();
+        TracksKeeper tk = this.tracksKeeper;
+        if (tk == null) return Collections.emptyList();
 
-        int index = tracksKeeper.getCurrentTrackIndex();
-        int size = tracksKeeper.tracks.size();
-        List<ContextTrack> list = new ArrayList<>(size - index);
-        for (int i = index + 1; i < size; i++)
-            list.add(tracksKeeper.tracks.get(i));
+        synchronized (tk) {
+            int size = tk.tracks.size();
+            int start = Math.max(0, tk.getCurrentTrackIndex() + 1);
+            int remaining = Math.max(0, size - start);
+            List<ContextTrack> list = new ArrayList<>(remaining + (withQueue ? tk.queue.size() : 0));
+            if (withQueue) list.addAll(tk.queue);
+            for (int i = start; i < size; i++)
+                list.add(tk.tracks.get(i));
 
-        if (withQueue) list.addAll(0, tracksKeeper.queue);
-
-        return list;
+            return list;
+        }
     }
 
     @Nullable
     public ContextTrack getCurrentTrack() {
-        int index = tracksKeeper.getCurrentTrackIndex();
-        return tracksKeeper == null || tracksKeeper.tracks.size() < index ? null : tracksKeeper.tracks.get(index);
+        TracksKeeper tk = this.tracksKeeper;
+        if (tk == null) return null;
+
+        synchronized (tk) {
+            int index = tk.getCurrentTrackIndex();
+            if (index < 0 || index >= tk.tracks.size()) return null;
+            return tk.tracks.get(index);
+        }
     }
 
     @NotNull
     public List<ContextTrack> getPrevTracks() {
-        if (tracksKeeper == null) return Collections.emptyList();
+        TracksKeeper tk = this.tracksKeeper;
+        if (tk == null) return Collections.emptyList();
 
-        int index = tracksKeeper.getCurrentTrackIndex();
-        List<ContextTrack> list = new ArrayList<>(index);
-        for (int i = 0; i < index; i++)
-            list.add(tracksKeeper.tracks.get(i));
+        synchronized (tk) {
+            int end = Math.min(tk.tracks.size(), Math.max(0, tk.getCurrentTrackIndex()));
+            List<ContextTrack> list = new ArrayList<>(end);
+            for (int i = 0; i < end; i++)
+                list.add(tk.tracks.get(i));
 
-        return list;
+            return list;
+        }
     }
 
     @NotNull
