@@ -349,7 +349,9 @@ public final class DeviceStateHandler implements Closeable, DealerClient.Message
 
         @Nullable
         public static JsonObject getPlayerOptionsOverride(@NotNull JsonObject obj) {
-            return obj.getAsJsonObject("options").getAsJsonObject("player_options_override");
+            JsonObject options = obj.getAsJsonObject("options");
+            if (options == null) return null;
+            return options.getAsJsonObject("player_options_override");
         }
 
         public static boolean willSkipToSomething(@NotNull JsonObject obj) {
