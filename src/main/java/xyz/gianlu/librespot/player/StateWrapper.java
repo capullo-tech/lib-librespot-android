@@ -469,6 +469,7 @@ public class StateWrapper implements DeviceStateHandler.Listener, DealerClient.M
     }
 
     synchronized int getPosition() {
+        if (state.getIsPaused()) return (int) state.getPositionAsOfTimestamp();
         int diff = (int) (TimeProvider.currentTimeMillis() - state.getTimestamp());
         return (int) (state.getPositionAsOfTimestamp() + diff);
     }
@@ -596,6 +597,14 @@ public class StateWrapper implements DeviceStateHandler.Listener, DealerClient.M
     void skipTo(@NotNull ContextTrack track) {
         tracksKeeper.skipTo(track);
         setPosition(0);
+    }
+
+    int getCurrentTrackIndex() {
+        return tracksKeeper != null ? tracksKeeper.getCurrentTrackIndex() : -1;
+    }
+
+    boolean isPlayingQueue() {
+        return tracksKeeper != null && tracksKeeper.isPlayingQueue;
     }
 
     @Nullable

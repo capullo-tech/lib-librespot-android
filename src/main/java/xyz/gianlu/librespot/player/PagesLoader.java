@@ -142,7 +142,7 @@ public final class PagesLoader {
     }
 
     @NotNull
-    List<ContextTrack> currentPage() throws IOException, MercuryClient.MercuryException {
+    public List<ContextTrack> currentPage() throws IOException, MercuryClient.MercuryException {
         return getPage(currentPage);
     }
 
@@ -151,7 +151,7 @@ public final class PagesLoader {
         return zeroPageContextDescription;
     }
 
-    boolean nextPage() throws IOException, MercuryClient.MercuryException {
+    public boolean nextPage() throws IOException, MercuryClient.MercuryException {
         try {
             getPage(currentPage + 1);
             currentPage++;
