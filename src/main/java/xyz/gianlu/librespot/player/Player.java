@@ -246,6 +246,22 @@ public class Player implements Closeable {
         handleSkipPrev();
     }
 
+    public void skipTo(@NotNull ContextTrack track) {
+        if (playerSession == null) return;
+        int beforeIndex = state.getCurrentTrackIndex();
+        boolean wasQueue = state.isPlayingQueue();
+        state.skipTo(track);
+        if (!wasQueue && !state.isPlayingQueue() && beforeIndex == state.getCurrentTrackIndex()) {
+            playerSession.seekCurrent(0);
+            state.setPosition(0);
+            state.updated();
+            events.seeked(0);
+        } else {
+            state.setPosition(0);
+            loadTrack(true, TransitionInfo.skipTo(state));
+        }
+    }
+
     public void seek(int pos) {
         handleSeek(pos);
     }
@@ -587,6 +603,7 @@ public class Player implements Closeable {
 
     private void handlePause() {
         if (!state.isPaused()) {
+            int fallbackPos = state.getPosition();
             state.setState(true, true, false);
             sink.pause(false);
 
@@ -594,7 +611,7 @@ public class Player implements Closeable {
                 if (playerSession != null)
                     state.setPosition(playerSession.currentTime());
             } catch (Decoder.CannotGetTimeException ex) {
-                state.setPosition(state.getPosition());
+                state.setPosition(fallbackPos);
             }
 
             state.updated();
@@ -656,10 +673,19 @@ public class Player implements Closeable {
 
     private void handleSkipPrev() {
         if (state.getPosition() < 3000) {
+            int beforeIndex = state.getCurrentTrackIndex();
+            boolean wasQueue = state.isPlayingQueue();
             StateWrapper.PreviousPlayable prev = state.previousPlayable();
             if (prev.isOk()) {
-                state.setPosition(0);
-                loadTrack(true, TransitionInfo.skippedPrev(state));
+                if (!wasQueue && !state.isPlayingQueue() && beforeIndex == state.getCurrentTrackIndex() && playerSession != null) {
+                    playerSession.seekCurrent(0);
+                    state.setPosition(0);
+                    state.updated();
+                    events.seeked(0);
+                } else {
+                    state.setPosition(0);
+                    loadTrack(true, TransitionInfo.skippedPrev(state));
+                }
             } else {
                 LOGGER.error("Failed loading previous song: " + prev);
                 panicState(null);
@@ -668,6 +694,7 @@ public class Player implements Closeable {
             playerSession.seekCurrent(0);
             state.setPosition(0);
             state.updated();
+            events.seeked(0);
         }
     }
 
