@@ -13,6 +13,26 @@ android {
     defaultConfig {
         minSdk = libs.versions.minSdk.get().toInt()
         consumerProguardFiles("consumer-rules.pro")
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+        externalNativeBuild {
+            cmake {
+                arguments += listOf("-DANDROID_STL=c++_static")
+            }
+        }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+            version = "3.22.1"
+        }
+    }
+
+    sourceSets {
+        getByName("androidTest") {
+            assets.directories.add("build/bench-assets")
+        }
     }
 
     buildTypes {
@@ -62,6 +82,9 @@ dependencies {
     api("org.jcraft:jorbis:0.0.17")
     api("com.badlogicgames.jlayer:jlayer:1.0.2-gdx")
     api("com.squareup.okhttp3:okhttp:4.12.0")
+
+    androidTestImplementation("androidx.test.ext:junit:1.2.1")
+    androidTestImplementation("androidx.test:runner:1.6.2")
 }
 
 publishing {
