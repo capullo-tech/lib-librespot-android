@@ -24,5 +24,12 @@ import java.io.IOException;
 public interface AudioDecrypt {
     void decryptChunk(int chunkIndex, byte[] buffer) throws IOException;
 
+    default void decryptChunk(int chunkIndex, byte[] src, byte[] dst) throws IOException {
+        if (src != dst) {
+            System.arraycopy(src, 0, dst, 0, src.length);
+        }
+        decryptChunk(chunkIndex, dst);
+    }
+
     int decryptTimeMs();
 }

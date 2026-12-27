@@ -36,24 +36,66 @@ import xyz.gianlu.librespot.common.Utils;
 import xyz.gianlu.librespot.core.Session;
 import xyz.gianlu.librespot.core.TokenProvider;
 
+import java.io.Closeable;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.ByteBuffer;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static xyz.gianlu.librespot.audio.storage.ChannelManager.CHUNK_SIZE;
 
 /**
  * @author Gianlu
  */
-public class CdnManager {
+public class CdnManager implements Closeable {
     private static final Logger LOGGER = LoggerFactory.getLogger(CdnManager.class);
+    /**
+     * Maximum number of decrypted 128 KB chunks kept in Java heap per track when disk caching is
+     * enabled (32 chunks = 4 MB cap, preventing unbounded RAM growth on podcasts and FLAC tracks).
+     */
+    private static final int MAX_IN_MEMORY_CHUNKS = 32;
+
     private final Session session;
+    private final ThreadPoolExecutor fetchExecutor;
+    private final ThreadPoolExecutor cacheWriteExecutor;
 
     public CdnManager(@NotNull Session session) {
         this.session = session;
+        this.fetchExecutor = new ThreadPoolExecutor(
+                4, 8, 60L, TimeUnit.SECONDS,
+                new LinkedBlockingQueue<>(),
+                new NameThreadFactory(r -> "cdn-fetch-" + r.hashCode())
+        );
+        this.fetchExecutor.allowCoreThreadTimeOut(true);
+
+        this.cacheWriteExecutor = new ThreadPoolExecutor(
+                1, 2, 60L, TimeUnit.SECONDS,
+                new LinkedBlockingQueue<>(),
+                new NameThreadFactory(r -> "cdn-cache-write-" + r.hashCode())
+        );
+        this.cacheWriteExecutor.allowCoreThreadTimeOut(true);
+    }
+
+    @NotNull
+    ExecutorService fetchExecutor() {
+        return fetchExecutor;
+    }
+
+    @Override
+    public void close() {
+        fetchExecutor.shutdown();
+        cacheWriteExecutor.shutdown();
     }
 
     @NotNull
@@ -75,13 +117,19 @@ public class CdnManager {
     @NotNull
     public Streamer streamExternalEpisode(@NotNull Metadata.Episode episode, @NotNull HttpUrl externalUrl, @Nullable HaltListener haltListener) throws IOException, CdnException {
         return new Streamer(new StreamId(episode), SuperAudioFormat.MP3 /* Guaranteed */, new CdnUrl(null, externalUrl),
-                session.cache(), new NoopAudioDecrypt(), haltListener);
+                session.cache(), new NoopAudioDecrypt(), null, haltListener);
     }
 
     @NotNull
     public Streamer streamFile(@NotNull Metadata.AudioFile file, @NotNull byte[] key, @NotNull HttpUrl url, @Nullable HaltListener haltListener) throws IOException, CdnException {
         return new Streamer(new StreamId(file), SuperAudioFormat.get(file.getFormat()), new CdnUrl(file.getFileId(), url),
-                session.cache(), new AesAudioDecrypt(key), haltListener);
+                session.cache(), new AesAudioDecrypt(key), null, haltListener);
+    }
+
+    @NotNull
+    Streamer streamFile(@NotNull Metadata.AudioFile file, @NotNull Future<byte[]> keyFuture, @NotNull HttpUrl url, @Nullable HaltListener haltListener) throws IOException, CdnException {
+        return new Streamer(new StreamId(file), SuperAudioFormat.get(file.getFormat()), new CdnUrl(file.getFileId(), url),
+                session.cache(), null, keyFuture, haltListener);
     }
 
     /**
@@ -139,12 +187,12 @@ public class CdnManager {
         }
 
         @NotNull
-        HttpUrl url() throws CdnException {
+        synchronized HttpUrl url() throws CdnException {
             if (expiration == -1) return url;
 
             if (expiration <= System.currentTimeMillis() + TimeUnit.MINUTES.toMillis(5)) {
                 try {
-                    url = getAudioUrl(fileId);
+                    setUrl(getAudioUrl(fileId));
                 } catch (IOException | TokenProvider.TokenException ex) {
                     throw new CdnException(ex);
                 }
@@ -197,7 +245,6 @@ public class CdnManager {
 
     public class Streamer implements DecodedAudioStream, GeneralWritableStream {
         private final StreamId streamId;
-        private final ExecutorService executorService = Executors.newCachedThreadPool(new NameThreadFactory((r) -> "cdn-async-" + r.hashCode()));
         private final SuperAudioFormat format;
         private final AudioDecrypt audioDecrypt;
         private final CdnUrl cdnUrl;
@@ -205,56 +252,79 @@ public class CdnManager {
         private final byte[][] buffer;
         private final boolean[] available;
         private final boolean[] requested;
+        private final boolean[] cachedOnDisk;
         private final int chunks;
         private final InternalStream internalStream;
         private final CacheManager.Handler cacheHandler;
         private final HaltListener haltListener;
 
+        private final Object lruLock = new Object();
+        private final LinkedHashMap<Integer, Boolean> lruChunks = new LinkedHashMap<>(48, 0.75f, true);
+        private volatile int lastAccessedChunk = 0;
+
+        private final AtomicInteger activeCacheOps = new AtomicInteger(0);
+        private final AtomicBoolean streamClosed = new AtomicBoolean(false);
+        private final AtomicBoolean cacheClosed = new AtomicBoolean(false);
+
         private Streamer(@NotNull StreamId streamId, @NotNull SuperAudioFormat format, @NotNull CdnUrl cdnUrl, @Nullable CacheManager cache,
-                         @Nullable AudioDecrypt audioDecrypt, @Nullable HaltListener haltListener) throws IOException, CdnException {
+                         @Nullable AudioDecrypt audioDecrypt, @Nullable Future<byte[]> keyFuture, @Nullable HaltListener haltListener) throws IOException, CdnException {
             this.streamId = streamId;
             this.format = format;
-            this.audioDecrypt = audioDecrypt;
             this.cdnUrl = cdnUrl;
             this.haltListener = haltListener;
             this.cacheHandler = cache != null ? cache.getHandler(streamId) : null;
 
             boolean fromCache;
             byte[] firstChunk;
-            byte[] sizeHeader;
-            if (cacheHandler != null && (sizeHeader = cacheHandler.getHeader(AudioFileFetch.HEADER_SIZE)) != null) {
-                size = ByteBuffer.wrap(sizeHeader).getInt() * 4;
-                chunks = (size + CHUNK_SIZE - 1) / CHUNK_SIZE;
+            try {
+                byte[] sizeHeader;
+                if (cacheHandler != null && (sizeHeader = cacheHandler.getHeader(AudioFileFetch.HEADER_SIZE)) != null) {
+                    size = ByteBuffer.wrap(sizeHeader).getInt() * 4;
+                    chunks = (size + CHUNK_SIZE - 1) / CHUNK_SIZE;
 
-                try {
-                    firstChunk = cacheHandler.readChunk(0);
-                    fromCache = true;
-                } catch (IOException | CacheManager.BadChunkHashException ex) {
-                    LOGGER.error("Failed getting first chunk from cache.", ex);
+                    try {
+                        firstChunk = cacheHandler.readChunk(0);
+                        fromCache = true;
+                    } catch (IOException | CacheManager.BadChunkHashException ex) {
+                        LOGGER.error("Failed getting first chunk from cache.", ex);
 
+                        InternalResponse resp = request(0, CHUNK_SIZE - 1);
+                        firstChunk = resp.buffer;
+                        fromCache = false;
+                    }
+                } else {
                     InternalResponse resp = request(0, CHUNK_SIZE - 1);
+                    String contentRange = resp.headers.get("Content-Range");
+                    if (contentRange == null)
+                        throw new IOException("Missing Content-Range header!");
+
+                    String[] split = Utils.split(contentRange, '/');
+                    size = Integer.parseInt(split[1]);
+                    chunks = (size + CHUNK_SIZE - 1) / CHUNK_SIZE;
+
+                    if (cacheHandler != null)
+                        cacheHandler.setHeader(AudioFileFetch.HEADER_SIZE, ByteBuffer.allocate(4).putInt(size / 4).array());
+
                     firstChunk = resp.buffer;
                     fromCache = false;
                 }
-            } else {
-                InternalResponse resp = request(0, CHUNK_SIZE - 1);
-                String contentRange = resp.headers.get("Content-Range");
-                if (contentRange == null)
-                    throw new IOException("Missing Content-Range header!");
 
-                String[] split = Utils.split(contentRange, '/');
-                size = Integer.parseInt(split[1]);
-                chunks = (size + CHUNK_SIZE - 1) / CHUNK_SIZE;
-
-                if (cacheHandler != null)
-                    cacheHandler.setHeader(AudioFileFetch.HEADER_SIZE, ByteBuffer.allocate(4).putInt(size / 4).array());
-
-                firstChunk = resp.buffer;
-                fromCache = false;
+                if (audioDecrypt != null) {
+                    this.audioDecrypt = audioDecrypt;
+                } else if (keyFuture != null) {
+                    this.audioDecrypt = new AesAudioDecrypt(awaitAudioKey(keyFuture));
+                } else {
+                    this.audioDecrypt = new NoopAudioDecrypt();
+                }
+            } catch (IOException | CdnException | RuntimeException ex) {
+                if (keyFuture != null) keyFuture.cancel(true);
+                closeCacheHandlerOnce();
+                throw ex;
             }
 
             available = new boolean[chunks];
             requested = new boolean[chunks];
+            cachedOnDisk = new boolean[chunks];
             buffer = new byte[chunks][];
             internalStream = new InternalStream(session.configuration().retryOnChunkError);
 
@@ -262,23 +332,117 @@ public class CdnManager {
             writeChunk(firstChunk, 0, fromCache);
         }
 
+        @NotNull
+        private byte[] awaitAudioKey(@NotNull Future<byte[]> keyFuture) throws IOException {
+            try {
+                return keyFuture.get();
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+                throw new IOException("Interrupted waiting for audio key", ex);
+            } catch (ExecutionException ex) {
+                Throwable cause = ex.getCause();
+                if (cause instanceof IOException) throw (IOException) cause;
+                if (cause instanceof RuntimeException) throw (RuntimeException) cause;
+                throw new IOException("Failed fetching audio key", cause);
+            }
+        }
+
+        private void closeCacheHandlerOnce() {
+            if (cacheHandler != null && cacheClosed.compareAndSet(false, true)) {
+                try {
+                    cacheHandler.close();
+                } catch (IOException ignored) {
+                }
+            }
+        }
+
+        private boolean tryAcquireCacheOp() {
+            if (cacheHandler == null || streamClosed.get()) return false;
+            activeCacheOps.incrementAndGet();
+            if (streamClosed.get()) {
+                releaseCacheOp();
+                return false;
+            }
+            return true;
+        }
+
+        private void releaseCacheOp() {
+            if (activeCacheOps.decrementAndGet() == 0 && streamClosed.get()) {
+                closeCacheHandlerOnce();
+            }
+        }
+
+        private void scheduleAsyncCacheWrite(@NotNull byte[] encryptedChunk, int chunkIndex) {
+            if (!tryAcquireCacheOp()) return;
+            try {
+                cacheWriteExecutor.execute(() -> {
+                    try {
+                        if (!streamClosed.get()) {
+                            cacheHandler.writeChunk(encryptedChunk, chunkIndex);
+                            cachedOnDisk[chunkIndex] = true;
+                        }
+                    } catch (IOException ex) {
+                        if (!streamClosed.get()) {
+                            LOGGER.warn("Failed writing to cache! {index: {}}", chunkIndex, ex);
+                        }
+                    } finally {
+                        releaseCacheOp();
+                    }
+                });
+            } catch (RejectedExecutionException ex) {
+                releaseCacheOp();
+            }
+        }
+
+        private void touchAndMaybeEvict(int chunkIndex) {
+            if (cacheHandler == null) return;
+            int activeChunk = lastAccessedChunk;
+            synchronized (lruLock) {
+                lruChunks.put(chunkIndex, Boolean.TRUE);
+                if (lruChunks.size() <= MAX_IN_MEMORY_CHUNKS) return;
+
+                Iterator<Map.Entry<Integer, Boolean>> it = lruChunks.entrySet().iterator();
+                while (lruChunks.size() > MAX_IN_MEMORY_CHUNKS && it.hasNext()) {
+                    int candidate = it.next().getKey();
+                    // Keep chunk 0 (headers), chunks not yet persisted to disk, and the active
+                    // playback + preload window resident in RAM.
+                    if (candidate == 0) continue;
+                    if (!cachedOnDisk[candidate]) continue;
+                    if (candidate >= activeChunk - 1 && candidate <= activeChunk + 4) continue;
+                    if (internalStream.evictChunk(candidate)) {
+                        it.remove();
+                    }
+                }
+            }
+        }
+
         @Override
         public void writeChunk(@NotNull byte[] chunk, int chunkIndex, boolean cached) throws IOException {
             if (internalStream.isClosed()) return;
 
-            if (!cached && cacheHandler != null) {
-                try {
-                    cacheHandler.writeChunk(chunk, chunkIndex);
-                } catch (IOException ex) {
-                    LOGGER.warn("Failed writing to cache! {index: {}}", chunkIndex, ex);
-                }
-            }
-
             LOGGER.trace("Chunk {}/{} completed, cached: {}, stream: {}", chunkIndex, chunks, cached, describe());
 
-            buffer[chunkIndex] = chunk;
-            audioDecrypt.decryptChunk(chunkIndex, chunk);
-            internalStream.notifyChunkAvailable(chunkIndex);
+            byte[] decrypted;
+            if (!cached && cacheHandler != null) {
+                if (audioDecrypt instanceof NoopAudioDecrypt) {
+                    decrypted = chunk;
+                } else {
+                    // Decrypt out-of-place so the decoder wakes immediately while the untouched
+                    // ciphertext is persisted to disk asynchronously.
+                    decrypted = new byte[chunk.length];
+                    audioDecrypt.decryptChunk(chunkIndex, chunk, decrypted);
+                }
+                internalStream.publishChunk(chunkIndex, decrypted);
+                scheduleAsyncCacheWrite(chunk, chunkIndex);
+            } else {
+                if (cached) {
+                    cachedOnDisk[chunkIndex] = true;
+                }
+                audioDecrypt.decryptChunk(chunkIndex, chunk);
+                internalStream.publishChunk(chunkIndex, chunk);
+            }
+
+            touchAndMaybeEvict(chunkIndex);
         }
 
         @Override
@@ -303,33 +467,41 @@ public class CdnManager {
         }
 
         private void requestChunk(int index) {
-            if (cacheHandler != null) {
+            if (internalStream.isClosed()) return;
+
+            if (tryAcquireCacheOp()) {
                 try {
                     if (cacheHandler.hasChunk(index)) {
                         cacheHandler.readChunk(index, this);
                         return;
                     }
                 } catch (IOException | CacheManager.BadChunkHashException ex) {
+                    if (internalStream.isClosed()) return;
                     LOGGER.error("Failed requesting chunk from cache, index: {}", index, ex);
+                } finally {
+                    releaseCacheOp();
                 }
             }
+
+            if (internalStream.isClosed()) return;
 
             try {
                 InternalResponse resp = request(index);
                 writeChunk(resp.buffer, index, false);
             } catch (IOException | CdnException ex) {
+                if (internalStream.isClosed()) return;
                 LOGGER.error("Failed requesting chunk from network, index: {}", index, ex);
                 internalStream.notifyChunkError(index, new AbsChunkedInputStream.ChunkException(ex));
             }
         }
 
         @NotNull
-        public synchronized InternalResponse request(int chunk) throws IOException, CdnException {
+        public InternalResponse request(int chunk) throws IOException, CdnException {
             return request(CHUNK_SIZE * chunk, (chunk + 1) * CHUNK_SIZE - 1);
         }
 
         @NotNull
-        public synchronized InternalResponse request(int rangeStart, int rangeEnd) throws IOException, CdnException {
+        public InternalResponse request(int rangeStart, int rangeEnd) throws IOException, CdnException {
             try (Response resp = session.client().newCall(new Request.Builder().get().url(cdnUrl.url())
                     .header("Range", "bytes=" + rangeStart + "-" + rangeEnd)
                     .build()).execute()) {
@@ -357,15 +529,22 @@ public class CdnManager {
 
             @Override
             public void close() {
+                streamClosed.set(true);
                 super.close();
-                executorService.shutdown();
-
-                if (cacheHandler != null) {
-                    try {
-                        cacheHandler.close();
-                    } catch (IOException ignored) {
-                    }
+                clearBuffers();
+                synchronized (lruLock) {
+                    lruChunks.clear();
                 }
+
+                if (activeCacheOps.get() == 0) {
+                    closeCacheHandlerOnce();
+                }
+            }
+
+            @Override
+            protected void onChunkAccessed(int chunk) {
+                lastAccessedChunk = chunk;
+                touchAndMaybeEvict(chunk);
             }
 
             @Override
@@ -395,17 +574,32 @@ public class CdnManager {
 
             @Override
             protected void requestChunkFromStream(int index) {
-                executorService.execute(() -> requestChunk(index));
+                if (isClosed()) return;
+                try {
+                    fetchExecutor.execute(() -> requestChunk(index));
+                } catch (RejectedExecutionException ex) {
+                    notifyChunkError(index, new ChunkException(ex));
+                }
             }
 
             @Override
             public void streamReadHalted(int chunk, long time) {
-                if (haltListener != null) executorService.submit(() -> haltListener.streamReadHalted(chunk, time));
+                if (haltListener != null && !isClosed()) {
+                    try {
+                        fetchExecutor.execute(() -> haltListener.streamReadHalted(chunk, time));
+                    } catch (RejectedExecutionException ignored) {
+                    }
+                }
             }
 
             @Override
             public void streamReadResumed(int chunk, long time) {
-                if (haltListener != null) executorService.submit(() -> haltListener.streamReadResumed(chunk, time));
+                if (haltListener != null && !isClosed()) {
+                    try {
+                        fetchExecutor.execute(() -> haltListener.streamReadResumed(chunk, time));
+                    } catch (RejectedExecutionException ignored) {
+                    }
+                }
             }
         }
     }

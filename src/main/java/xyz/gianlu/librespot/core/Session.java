@@ -513,6 +513,11 @@ public final class Session implements Closeable {
             channelManager = null;
         }
 
+        if (cdnManager != null) {
+            cdnManager.close();
+            cdnManager = null;
+        }
+
         if (eventService != null) {
             eventService.close();
             eventService = null;
