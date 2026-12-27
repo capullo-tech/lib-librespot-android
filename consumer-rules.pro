@@ -5,6 +5,15 @@
     public <init>(xyz.gianlu.librespot.player.decoders.SeekableInputStream, float, int);
 }
 
+# JNI native decoder bridge and callbacks invoked from liblibrespot_decoders.so
+-keep class xyz.gianlu.librespot.audio.decoders.NativeDecoders {
+    native <methods>;
+}
+-keepclassmembers class xyz.gianlu.librespot.audio.decoders.NativeDecoderBase {
+    int jniRead(byte[], int);
+    boolean jniSeek(int);
+}
+
 # JsonMercuryRequest.instantiate(...) instantiates JsonWrapper subclasses via JsonObject constructor
 -keepclassmembers class * extends xyz.gianlu.librespot.json.JsonWrapper {
     public <init>(com.google.gson.JsonObject);

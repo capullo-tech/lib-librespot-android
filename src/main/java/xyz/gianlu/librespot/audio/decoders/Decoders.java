@@ -35,6 +35,11 @@ public final class Decoders {
     private static final Logger LOGGER = LoggerFactory.getLogger(Decoders.class);
 
     static {
+        if (NativeDecoders.isAvailable()) {
+            registerDecoder(SuperAudioFormat.VORBIS, NativeVorbisDecoder.class);
+            registerDecoder(SuperAudioFormat.MP3, NativeMp3Decoder.class);
+            registerDecoder(SuperAudioFormat.FLAC, NativeFlacDecoder.class);
+        }
         registerDecoder(SuperAudioFormat.VORBIS, VorbisDecoder.class);
         registerDecoder(SuperAudioFormat.MP3, Mp3Decoder.class);
     }
