@@ -34,6 +34,7 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.*;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static xyz.gianlu.librespot.audio.storage.ChannelManager.CHUNK_SIZE;
 
@@ -54,7 +55,7 @@ public class CacheManager implements Closeable {
     private static final int HEADER_HASH = 253;
     private final File parent;
     private final CacheJournal journal;
-    private final Map<String, Handler> fileHandlers = Collections.synchronizedMap(new HashMap<>());
+    private final Map<String, SharedFile> openFiles = new HashMap<>();
 
     public CacheManager(@NotNull Session.Configuration conf) throws IOException {
         if (!conf.cacheEnabled) {
@@ -125,8 +126,14 @@ public class CacheManager implements Closeable {
 
     @Override
     public void close() throws IOException {
-        for (Handler handler : new ArrayList<>(fileHandlers.values()))
-            handler.close();
+        List<SharedFile> toClose;
+        synchronized (openFiles) {
+            toClose = new ArrayList<>(openFiles.values());
+            openFiles.clear();
+        }
+
+        for (SharedFile shared : toClose)
+            shared.forceClose();
 
         if (journal != null) journal.close();
     }
@@ -155,13 +162,28 @@ public class CacheManager implements Closeable {
     public Handler getHandler(@NotNull String id) throws IOException {
         if (journal == null) return null;
 
-        Handler handler = fileHandlers.get(id);
-        if (handler == null) {
-            handler = new Handler(id, getCacheFile(parent, id));
-            fileHandlers.put(id, handler);
+        synchronized (openFiles) {
+            SharedFile shared = openFiles.get(id);
+            if (shared == null || shared.isClosed()) {
+                shared = new SharedFile(id, getCacheFile(parent, id));
+                openFiles.put(id, shared);
+            }
+            shared.retain();
+            return new Handler(id, shared);
         }
+    }
 
-        return handler;
+    private void releaseSharedFile(@NotNull String streamId, @NotNull SharedFile shared) throws IOException {
+        boolean shouldClose;
+        synchronized (openFiles) {
+            shouldClose = shared.release();
+            if (shouldClose && openFiles.get(streamId) == shared) {
+                openFiles.remove(streamId);
+            }
+        }
+        if (shouldClose) {
+            shared.forceClose();
+        }
     }
 
     @Nullable
@@ -176,20 +198,56 @@ public class CacheManager implements Closeable {
         }
     }
 
-    public class Handler implements Closeable {
-        private final String streamId;
+    private final class SharedFile {
         private final RandomAccessFile io;
-        private boolean updatedTimestamp = false;
+        private int refCount = 0;
+        private volatile boolean closed = false;
 
-        private Handler(@NotNull String streamId, @NotNull File file) throws IOException {
-            this.streamId = streamId;
-
+        private SharedFile(@NotNull String streamId, @NotNull File file) throws IOException {
             if (!file.exists() && !file.createNewFile())
                 throw new IOException("Couldn't create cache file!");
 
             this.io = new RandomAccessFile(file, "rwd");
-
             journal.createIfNeeded(streamId);
+        }
+
+        void retain() {
+            refCount++;
+        }
+
+        boolean release() {
+            if (closed) return false;
+            refCount--;
+            if (refCount <= 0) {
+                closed = true;
+                return true;
+            }
+            return false;
+        }
+
+        boolean isClosed() {
+            return closed;
+        }
+
+        void forceClose() throws IOException {
+            closed = true;
+            synchronized (io) {
+                io.close();
+            }
+        }
+    }
+
+    public class Handler implements Closeable {
+        private final String streamId;
+        private final SharedFile shared;
+        private final RandomAccessFile io;
+        private final AtomicBoolean closed = new AtomicBoolean(false);
+        private boolean updatedTimestamp = false;
+
+        private Handler(@NotNull String streamId, @NotNull SharedFile shared) {
+            this.streamId = streamId;
+            this.shared = shared;
+            this.io = shared.io;
         }
 
         private void updateTimestamp() {
@@ -306,10 +364,8 @@ public class CacheManager implements Closeable {
 
         @Override
         public void close() throws IOException {
-            fileHandlers.remove(streamId);
-            synchronized (io) {
-                io.close();
-            }
+            if (!closed.compareAndSet(false, true)) return;
+            releaseSharedFile(streamId, shared);
         }
     }
 }
