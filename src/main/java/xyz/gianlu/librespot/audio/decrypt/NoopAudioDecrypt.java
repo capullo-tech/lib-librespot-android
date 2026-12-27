@@ -25,6 +25,13 @@ public final class NoopAudioDecrypt implements AudioDecrypt {
     }
 
     @Override
+    public void decryptChunk(int chunkIndex, byte[] src, byte[] dst) {
+        if (src != dst) {
+            System.arraycopy(src, 0, dst, 0, src.length);
+        }
+    }
+
+    @Override
     public int decryptTimeMs() {
         return 0;
     }

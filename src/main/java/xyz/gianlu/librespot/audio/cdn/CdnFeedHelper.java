@@ -34,6 +34,7 @@ import xyz.gianlu.librespot.core.Session;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.util.concurrent.Future;
 
 /**
  * @author Gianlu
@@ -57,10 +58,13 @@ public final class CdnFeedHelper {
     public static @NotNull LoadedStream loadTrack(@NotNull Session session, Metadata.@NotNull Track track, Metadata.@NotNull AudioFile file,
                                                   @NotNull HttpUrl url, boolean preload, @Nullable HaltListener haltListener) throws IOException, CdnManager.CdnException {
         long start = System.currentTimeMillis();
-        byte[] key = session.audioKey().getAudioKey(track.getGid(), file.getFileId());
-        int audioKeyTime = (int) (System.currentTimeMillis() - start);
+        // Overlap Spotify AP audioKey round-trip with CDN chunk 0 fetch (which only needs the key for decryption).
+        Future<byte[]> keyFuture = session.cdn().fetchExecutor().submit(
+                () -> session.audioKey().getAudioKey(track.getGid(), file.getFileId())
+        );
 
-        CdnManager.Streamer streamer = session.cdn().streamFile(file, key, url, haltListener);
+        CdnManager.Streamer streamer = session.cdn().streamFile(file, keyFuture, url, haltListener);
+        int audioKeyTime = (int) (System.currentTimeMillis() - start);
         InputStream in = streamer.stream();
         NormalizationData normalizationData = NormalizationData.read(in);
         if (in.skip(0xa7) != 0xa7) throw new IOException("Couldn't skip 0xa7 bytes!");
@@ -89,10 +93,12 @@ public final class CdnFeedHelper {
 
     public static @NotNull LoadedStream loadEpisode(@NotNull Session session, Metadata.@NotNull Episode episode, @NotNull Metadata.AudioFile file, @NotNull HttpUrl url, @Nullable HaltListener haltListener) throws IOException, CdnManager.CdnException {
         long start = System.currentTimeMillis();
-        byte[] key = session.audioKey().getAudioKey(episode.getGid(), file.getFileId());
-        int audioKeyTime = (int) (System.currentTimeMillis() - start);
+        Future<byte[]> keyFuture = session.cdn().fetchExecutor().submit(
+                () -> session.audioKey().getAudioKey(episode.getGid(), file.getFileId())
+        );
 
-        CdnManager.Streamer streamer = session.cdn().streamFile(file, key, url, haltListener);
+        CdnManager.Streamer streamer = session.cdn().streamFile(file, keyFuture, url, haltListener);
+        int audioKeyTime = (int) (System.currentTimeMillis() - start);
         InputStream in = streamer.stream();
         NormalizationData normalizationData = NormalizationData.read(in);
         if (in.skip(0xa7) != 0xa7) throw new IOException("Couldn't skip 0xa7 bytes!");

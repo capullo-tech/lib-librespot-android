@@ -135,6 +135,60 @@ public abstract class AbsChunkedInputStream extends SeekableInputStream implemen
     }
 
     /**
+     * Optional hook invoked when a chunk is read; subclasses with disk backing may use this
+     * to maintain a bounded in-memory LRU window.
+     */
+    protected void onChunkAccessed(int chunk) {
+    }
+
+    /**
+     * Atomically stores decrypted chunk bytes, marks the chunk available, and wakes any waiter.
+     */
+    public final void publishChunk(int index, @NotNull byte[] data) {
+        synchronized (waitLock) {
+            if (closed) return;
+            boolean wasAvailable = availableChunks()[index];
+            buffer()[index] = data;
+            availableChunks()[index] = true;
+            if (!wasAvailable) {
+                decodedLength = Math.min(size(), decodedLength + data.length);
+            }
+            if (index == waitForChunk) {
+                waitForChunk = -1;
+                waitLock.notifyAll();
+            }
+        }
+    }
+
+    /**
+     * Evicts a chunk from RAM while holding {@code waitLock}. Returns true if evicted.
+     */
+    public final boolean evictChunk(int index) {
+        synchronized (waitLock) {
+            if (closed || index == waitForChunk) return false;
+            if (!availableChunks()[index] || buffer()[index] == null) return false;
+            buffer()[index] = null;
+            availableChunks()[index] = false;
+            requestedChunks()[index] = false;
+            return true;
+        }
+    }
+
+    /**
+     * Releases all in-memory chunk byte arrays under {@code waitLock} on close.
+     */
+    protected final void clearBuffers() {
+        synchronized (waitLock) {
+            byte[][] buf = buffer();
+            boolean[] avail = availableChunks();
+            for (int i = 0; i < buf.length; i++) {
+                buf[i] = null;
+                avail[i] = false;
+            }
+        }
+    }
+
+    /**
      * Chunk if {@param chunk} is available or wait until it becomes, also handles the retry mechanism.
      *
      * @param chunk  The chunk index
@@ -145,40 +199,59 @@ public abstract class AbsChunkedInputStream extends SeekableInputStream implemen
     private void checkAvailability(int chunk, boolean wait, boolean halted) throws IOException {
         if (halted && !wait) throw new IllegalArgumentException();
 
-        if (!requestedChunks()[chunk]) {
-            requestChunkFromStream(chunk);
-            requestedChunks()[chunk] = true;
-        }
+        int[] toRequest = new int[PRELOAD_AHEAD + 1];
+        int toRequestCount = 0;
+        synchronized (waitLock) {
+            if (closed) throw new IOException("Stream is closed!");
 
-        for (int i = chunk + 1; i <= Math.min(chunks() - 1, chunk + PRELOAD_AHEAD); i++) {
-            if (!requestedChunks()[i] && retries[i] < PRELOAD_CHUNK_RETRIES) {
-                requestChunkFromStream(i);
-                requestedChunks()[i] = true;
+            if (!requestedChunks()[chunk] && !availableChunks()[chunk]) {
+                requestedChunks()[chunk] = true;
+                toRequest[toRequestCount++] = chunk;
+            }
+
+            int preloadEnd = Math.min(chunks() - 1, chunk + PRELOAD_AHEAD);
+            for (int i = chunk + 1; i <= preloadEnd; i++) {
+                if (!requestedChunks()[i] && !availableChunks()[i] && retries[i] < PRELOAD_CHUNK_RETRIES) {
+                    requestedChunks()[i] = true;
+                    toRequest[toRequestCount++] = i;
+                }
             }
         }
 
-        if (wait) {
-            if (availableChunks()[chunk]) return;
+        for (int k = 0; k < toRequestCount; k++) {
+            requestChunkFromStream(toRequest[k]);
+        }
 
+        if (wait) {
             boolean retry = false;
             synchronized (waitLock) {
+                if (closed) throw new IOException("Stream is closed!");
+                if (availableChunks()[chunk] && buffer()[chunk] != null) return;
+
                 if (!halted) streamReadHalted(chunk, System.currentTimeMillis());
 
-                try {
-                    chunkException = null;
-                    waitForChunk = chunk;
-                    waitLock.wait();
+                while (!closed && (!availableChunks()[chunk] || buffer()[chunk] == null)) {
+                    try {
+                        chunkException = null;
+                        waitForChunk = chunk;
+                        waitLock.wait();
 
-                    if (closed) return;
+                        if (closed) throw new IOException("Stream is closed!");
 
-                    if (chunkException != null) {
-                        if (shouldRetry(chunk)) retry = true;
-                        else throw chunkException;
+                        if (chunkException != null) {
+                            if (shouldRetry(chunk)) {
+                                retry = true;
+                                break;
+                            } else {
+                                throw chunkException;
+                            }
+                        }
+                    } catch (InterruptedException ex) {
+                        throw new IOException(ex);
                     }
-                } catch (InterruptedException ex) {
-                    throw new IOException(ex);
                 }
 
+                waitForChunk = -1;
                 if (!retry) streamReadResumed(chunk, System.currentTimeMillis());
             }
 
@@ -189,6 +262,22 @@ public abstract class AbsChunkedInputStream extends SeekableInputStream implemen
                 }
 
                 checkAvailability(chunk, true, true); // We must exit the synchronized block!
+            }
+        }
+    }
+
+    @NotNull
+    private byte[] acquireChunkData(int chunk) throws IOException {
+        while (true) {
+            checkAvailability(chunk, true, false);
+            synchronized (waitLock) {
+                if (closed) throw new IOException("Stream is closed!");
+                byte[] chunkData = buffer()[chunk];
+                if (availableChunks()[chunk] && chunkData != null) {
+                    return chunkData;
+                }
+                // Chunk was evicted between availability check and lock acquisition; re-request.
+                requestedChunks()[chunk] = false;
             }
         }
     }
@@ -211,10 +300,11 @@ public abstract class AbsChunkedInputStream extends SeekableInputStream implemen
             int chunk = pos / CHUNK_SIZE;
             int chunkOff = pos % CHUNK_SIZE;
 
-            checkAvailability(chunk, true, false);
+            byte[] chunkData = acquireChunkData(chunk);
+            onChunkAccessed(chunk);
 
-            int copy = Math.min(buffer()[chunk].length - chunkOff, len - i);
-            System.arraycopy(buffer()[chunk], chunkOff, b, off + i, copy);
+            int copy = Math.min(chunkData.length - chunkOff, len - i);
+            System.arraycopy(chunkData, chunkOff, b, off + i, copy);
             i += copy;
             pos += copy;
 
@@ -231,17 +321,22 @@ public abstract class AbsChunkedInputStream extends SeekableInputStream implemen
             return -1;
 
         int chunk = pos / CHUNK_SIZE;
-        checkAvailability(chunk, true, false);
+        byte[] chunkData = acquireChunkData(chunk);
+        onChunkAccessed(chunk);
 
-        return buffer()[chunk][pos++ % CHUNK_SIZE] & 0xff;
+        return chunkData[pos++ % CHUNK_SIZE] & 0xff;
     }
 
     public final void notifyChunkAvailable(int index) {
-        availableChunks()[index] = true;
-        decodedLength += buffer()[index].length;
-
         synchronized (waitLock) {
-            if (index == waitForChunk && !closed) {
+            if (closed) return;
+            boolean wasAvailable = availableChunks()[index];
+            availableChunks()[index] = true;
+            if (!wasAvailable && buffer()[index] != null) {
+                decodedLength += buffer()[index].length;
+            }
+
+            if (index == waitForChunk) {
                 waitForChunk = -1;
                 waitLock.notifyAll();
             }
@@ -249,11 +344,11 @@ public abstract class AbsChunkedInputStream extends SeekableInputStream implemen
     }
 
     public final void notifyChunkError(int index, @NotNull ChunkException ex) {
-        availableChunks()[index] = false;
-        requestedChunks()[index] = false;
-        retries[index] += 1;
-
         synchronized (waitLock) {
+            availableChunks()[index] = false;
+            requestedChunks()[index] = false;
+            retries[index] += 1;
+
             if (index == waitForChunk && !closed) {
                 chunkException = ex;
                 waitForChunk = -1;
