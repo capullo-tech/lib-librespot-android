@@ -25,6 +25,7 @@ import xyz.gianlu.librespot.player.mixing.output.*;
 
 import java.io.Closeable;
 import java.io.IOException;
+import java.nio.ByteBuffer;
 
 /**
  * @author devgianlu
@@ -135,11 +136,14 @@ public final class AudioSink implements Runnable, Closeable {
         thread.interrupt();
 
         clearOutputs();
+        mixing.close();
     }
 
     @Override
     public void run() {
-        byte[] buffer = new byte[Decoder.BUFFER_SIZE * 2];
+        final boolean useDirect = output.supportsDirectBuffer();
+        final ByteBuffer directBuffer = useDirect ? ByteBuffer.allocateDirect(Decoder.BUFFER_SIZE * 2) : null;
+        final byte[] buffer = useDirect ? null : new byte[Decoder.BUFFER_SIZE * 2];
 
         boolean started = false;
         while (!closed) {
@@ -162,8 +166,17 @@ public final class AudioSink implements Runnable, Closeable {
                         mixing.switchFormat = false;
                     }
 
-                    int count = mixing.read(buffer);
-                    output.write(buffer, 0, count);
+                    if (useDirect) {
+                        int count = mixing.readDirect(directBuffer, directBuffer.capacity());
+                        if (count > 0) {
+                            directBuffer.position(0);
+                            directBuffer.limit(count);
+                            output.write(directBuffer, 0, count);
+                        }
+                    } else {
+                        int count = mixing.read(buffer);
+                        if (count > 0) output.write(buffer, 0, count);
+                    }
                 } catch (IOException | SinkException ex) {
                     if (closed) break;
 

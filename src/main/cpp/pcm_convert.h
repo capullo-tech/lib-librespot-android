@@ -194,6 +194,139 @@ static inline void s32_to_s16_normalized(
     }
 }
 
+// Apply float gain to S16LE samples with branchless saturation to [-32768, 32767].
+static inline void s16_apply_gain(
+        const int16_t* src, int sampleCount, float gain, int16_t* dst) {
+    if (sampleCount <= 0) return;
+    if (gain == 1.0f) {
+        if (dst != src) {
+            __builtin_memcpy(dst, src, static_cast<size_t>(sampleCount) * sizeof(int16_t));
+        }
+        return;
+    }
+    if (gain == 0.0f) {
+        __builtin_memset(dst, 0, static_cast<size_t>(sampleCount) * sizeof(int16_t));
+        return;
+    }
+
+    int i = 0;
+#if defined(LIBRESPOT_USE_NEON)
+    const float32x4_t vgain = vdupq_n_f32(gain);
+    const float32x4_t vmax = vdupq_n_f32(32767.0f);
+    const float32x4_t vmin = vdupq_n_f32(-32768.0f);
+    for (; i + 8 <= sampleCount; i += 8) {
+        int16x8_t s = vld1q_s16(src + i);
+        float32x4_t f0 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s))), vgain);
+        float32x4_t f1 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s))), vgain);
+        f0 = vmaxq_f32(vminq_f32(f0, vmax), vmin);
+        f1 = vmaxq_f32(vminq_f32(f1, vmax), vmin);
+        int16x8_t out = vcombine_s16(vqmovn_s32(vcvtq_s32_f32(f0)), vqmovn_s32(vcvtq_s32_f32(f1)));
+        vst1q_s16(dst + i, out);
+    }
+#elif defined(LIBRESPOT_USE_SSE2)
+    const __m128 vgain = _mm_set1_ps(gain);
+    const __m128 vmax = _mm_set1_ps(32767.0f);
+    const __m128 vmin = _mm_set1_ps(-32768.0f);
+    const __m128i zero = _mm_setzero_si128();
+    for (; i + 8 <= sampleCount; i += 8) {
+        __m128i s = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i));
+        __m128i sign = _mm_cmpgt_epi16(zero, s);
+        __m128i lo32 = _mm_unpacklo_epi16(s, sign);
+        __m128i hi32 = _mm_unpackhi_epi16(s, sign);
+        __m128 f0 = _mm_max_ps(_mm_min_ps(_mm_mul_ps(_mm_cvtepi32_ps(lo32), vgain), vmax), vmin);
+        __m128 f1 = _mm_max_ps(_mm_min_ps(_mm_mul_ps(_mm_cvtepi32_ps(hi32), vgain), vmax), vmin);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i),
+                _mm_packs_epi32(_mm_cvttps_epi32(f0), _mm_cvttps_epi32(f1)));
+    }
+#endif
+    for (; i < sampleCount; ++i) {
+        dst[i] = float_to_s16_scalar(static_cast<float>(src[i]) * gain);
+    }
+}
+
+// Single-pass dual-channel crossfade mix: dst[i] = clamp((a[i] * fg + b[i] * sg) * gg).
+static inline void s16_merge_gain(
+        const int16_t* a, const int16_t* b, int sampleCount,
+        float gg, float fg, float sg, int16_t* dst) {
+    if (sampleCount <= 0) return;
+
+    const float ga = fg * gg;
+    const float gb = sg * gg;
+    int i = 0;
+
+#if defined(LIBRESPOT_USE_NEON)
+    const float32x4_t vga = vdupq_n_f32(ga);
+    const float32x4_t vgb = vdupq_n_f32(gb);
+    const float32x4_t vmax = vdupq_n_f32(32767.0f);
+    const float32x4_t vmin = vdupq_n_f32(-32768.0f);
+    for (; i + 8 <= sampleCount; i += 8) {
+        int16x8_t sa = vld1q_s16(a + i);
+        int16x8_t sb = vld1q_s16(b + i);
+        float32x4_t fa0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(sa)));
+        float32x4_t fa1 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(sa)));
+        float32x4_t fb0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(sb)));
+        float32x4_t fb1 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(sb)));
+
+        float32x4_t m0 = vmlaq_f32(vmulq_f32(fa0, vga), fb0, vgb);
+        float32x4_t m1 = vmlaq_f32(vmulq_f32(fa1, vga), fb1, vgb);
+        m0 = vmaxq_f32(vminq_f32(m0, vmax), vmin);
+        m1 = vmaxq_f32(vminq_f32(m1, vmax), vmin);
+
+        int16x8_t out = vcombine_s16(vqmovn_s32(vcvtq_s32_f32(m0)), vqmovn_s32(vcvtq_s32_f32(m1)));
+        vst1q_s16(dst + i, out);
+    }
+#elif defined(LIBRESPOT_USE_SSE2)
+    const __m128 vga = _mm_set1_ps(ga);
+    const __m128 vgb = _mm_set1_ps(gb);
+    const __m128 vmax = _mm_set1_ps(32767.0f);
+    const __m128 vmin = _mm_set1_ps(-32768.0f);
+    const __m128i zero = _mm_setzero_si128();
+    for (; i + 8 <= sampleCount; i += 8) {
+        __m128i sa = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a + i));
+        __m128i sb = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + i));
+        __m128i sgnA = _mm_cmpgt_epi16(zero, sa);
+        __m128i sgnB = _mm_cmpgt_epi16(zero, sb);
+        __m128 m0 = _mm_add_ps(
+                _mm_mul_ps(_mm_cvtepi32_ps(_mm_unpacklo_epi16(sa, sgnA)), vga),
+                _mm_mul_ps(_mm_cvtepi32_ps(_mm_unpacklo_epi16(sb, sgnB)), vgb));
+        __m128 m1 = _mm_add_ps(
+                _mm_mul_ps(_mm_cvtepi32_ps(_mm_unpackhi_epi16(sa, sgnA)), vga),
+                _mm_mul_ps(_mm_cvtepi32_ps(_mm_unpackhi_epi16(sb, sgnB)), vgb));
+        m0 = _mm_max_ps(_mm_min_ps(m0, vmax), vmin);
+        m1 = _mm_max_ps(_mm_min_ps(m1, vmax), vmin);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i),
+                _mm_packs_epi32(_mm_cvttps_epi32(m0), _mm_cvttps_epi32(m1)));
+    }
+#endif
+    for (; i < sampleCount; ++i) {
+        float val = static_cast<float>(a[i]) * ga + static_cast<float>(b[i]) * gb;
+        dst[i] = float_to_s16_scalar(val);
+    }
+}
+
+// Duplicate 16-bit mono samples into interleaved stereo (L=R=mono[i]).
+static inline void s16_mono_to_stereo(const int16_t* src, int monoSamples, int16_t* dst) {
+    int i = 0;
+#if defined(LIBRESPOT_USE_NEON)
+    for (; i + 8 <= monoSamples; i += 8) {
+        int16x8_t s = vld1q_s16(src + i);
+        int16x8x2_t dup = { { s, s } };
+        vst2q_s16(dst + i * 2, dup);
+    }
+#elif defined(LIBRESPOT_USE_SSE2)
+    for (; i + 8 <= monoSamples; i += 8) {
+        __m128i s = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i * 2), _mm_unpacklo_epi16(s, s));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i * 2 + 8), _mm_unpackhi_epi16(s, s));
+    }
+#endif
+    for (; i < monoSamples; ++i) {
+        int16_t v = src[i];
+        dst[i * 2] = v;
+        dst[i * 2 + 1] = v;
+    }
+}
+
 }  // namespace librespot
 
 #endif  // LIBRESPOT_PCM_CONVERT_H
