@@ -5,6 +5,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import xyz.gianlu.librespot.player.decoders.Decoder;
 import xyz.gianlu.librespot.player.decoders.SeekableInputStream;
+import xyz.gianlu.librespot.player.mixing.MixingLine;
 import xyz.gianlu.librespot.player.mixing.output.OutputAudioFormat;
 
 import java.io.IOException;
@@ -15,8 +16,10 @@ import java.io.OutputStream;
  * <p>
  * Guarantees:
  * - Zero steady-state heap allocations during {@link #readInternal(OutputStream)}.
+ * - Direct native-to-native handoff into {@link MixingLine} when backed by the native mixer
+ *   (zero Java PCM {@code byte[]} copy).
  * - Output chunks are capped at {@code Decoder.BUFFER_SIZE * 2} (4096 bytes), staying
- *   safely below {@code MixingLine}'s 8192-byte circular buffer capacity.
+ *   safely below {@code MixingLine}'s circular buffer capacity.
  * - Thread-safe {@link #close()} unblocks any in-flight stream read before freeing native state.
  * - Lock-free {@link #time()} for UI / crossfade polling.
  */
@@ -25,7 +28,7 @@ abstract class NativeDecoderBase extends Decoder {
     private static final int PCM_BUFFER_BYTES = Decoder.BUFFER_SIZE * 2; // 4096 bytes
 
     private final Object nativeLock = new Object();
-    private final byte[] pcmBuffer = new byte[PCM_BUFFER_BYTES];
+    private byte[] pcmBuffer;
     private long nativeHandle;
     private volatile int currentTimeMs = 0;
 
@@ -95,6 +98,31 @@ abstract class NativeDecoderBase extends Decoder {
     @Override
     protected int readInternal(@NotNull OutputStream out) throws IOException, DecoderException {
         if (closed) return -1;
+
+        // Fast path: decode directly into native MixingLine ring buffer (zero Java byte[] copy).
+        if (out instanceof MixingLine.MixingOutput) {
+            MixingLine.MixingOutput mixOut = (MixingLine.MixingOutput) out;
+            if (mixOut.isNativeDirectEligible()) {
+                int bytesProduced;
+                synchronized (nativeLock) {
+                    if (closed || nativeHandle == 0) return -1;
+                    bytesProduced = mixOut.decodeDirectlyFrom(nativeHandle, this, PCM_BUFFER_BYTES);
+                    if (bytesProduced > 0) {
+                        currentTimeMs = NativeDecoders.nativeGetTimeMs(nativeHandle);
+                    }
+                }
+                if (bytesProduced == 0) return -1;
+                if (bytesProduced < 0) {
+                    if (closed) return -1;
+                    throw new IOException("Native decoder failed reading stream");
+                }
+                return bytesProduced;
+            }
+        }
+
+        if (pcmBuffer == null) {
+            pcmBuffer = new byte[PCM_BUFFER_BYTES];
+        }
 
         int bytesProduced;
         synchronized (nativeLock) {

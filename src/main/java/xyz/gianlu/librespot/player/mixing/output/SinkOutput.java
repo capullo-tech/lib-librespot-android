@@ -21,16 +21,38 @@ import org.jetbrains.annotations.Range;
 
 import java.io.Closeable;
 import java.io.IOException;
+import java.nio.ByteBuffer;
 
 /**
  * @author devgianlu
  */
 public interface SinkOutput extends Closeable {
-    default boolean start(@NotNull OutputAudioFormat format) throws SinkException{
+    default boolean start(@NotNull OutputAudioFormat format) throws SinkException {
         return false;
     }
 
     void write(byte[] buffer, int offset, int len) throws IOException;
+
+    /**
+     * Override to return {@code true} if this sink implements {@link #write(ByteBuffer, int, int)}
+     * to consume off-heap direct PCM buffers without an intermediate Java {@code byte[]} copy
+     * (e.g. Android {@code AudioTrack.write(ByteBuffer, ...)} or JNI sinks).
+     */
+    default boolean supportsDirectBuffer() {
+        return false;
+    }
+
+    /**
+     * Zero-copy direct-buffer write variant invoked by {@code AudioSink} when
+     * {@link #supportsDirectBuffer()} returns {@code true}.
+     */
+    default void write(@NotNull ByteBuffer buffer, int offset, int len) throws IOException {
+        byte[] tmp = new byte[len];
+        ByteBuffer dup = buffer.duplicate();
+        dup.position(offset);
+        dup.get(tmp, 0, len);
+        write(tmp, 0, len);
+    }
 
     default boolean setVolume(@Range(from = 0, to = 1) float volume) {
         return false;
