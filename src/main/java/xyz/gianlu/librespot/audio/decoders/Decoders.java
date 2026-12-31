@@ -39,6 +39,8 @@ public final class Decoders {
             registerDecoder(SuperAudioFormat.VORBIS, NativeVorbisDecoder.class);
             registerDecoder(SuperAudioFormat.MP3, NativeMp3Decoder.class);
             registerDecoder(SuperAudioFormat.FLAC, NativeFlacDecoder.class);
+            registerDecoder(SuperAudioFormat.AAC, NativeAacDecoder.class);
+            registerDecoder(SuperAudioFormat.EXTENDED_AAC, NativeAacDecoder.class);
         }
         registerDecoder(SuperAudioFormat.VORBIS, VorbisDecoder.class);
         registerDecoder(SuperAudioFormat.MP3, Mp3Decoder.class);

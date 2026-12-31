@@ -327,6 +327,210 @@ static inline void s16_mono_to_stereo(const int16_t* src, int monoSamples, int16
     }
 }
 
+// Smooth C1 soft-knee limiter above +/-31500 (~ -0.34 dBFS) for dual-channel crossfade headroom.
+// Completely bit-transparent (linear identity) for |v| <= 31500.
+static inline int16_t soft_limit_s16_scalar(float v) {
+    constexpr float kKnee = 31500.0f;
+    constexpr float kHeadroom = 1267.0f;  // 32767 - 31500
+    if (v > kKnee) {
+        float d = v - kKnee;
+        v = kKnee + (kHeadroom * d) / (kHeadroom + d);
+        return v >= 32767.0f ? 32767 : static_cast<int16_t>(v);
+    }
+    if (v < -kKnee) {
+        float d = -v - kKnee;
+        v = -(kKnee + (kHeadroom * d) / (kHeadroom + d));
+        return v <= -32768.0f ? -32768 : static_cast<int16_t>(v);
+    }
+    return static_cast<int16_t>(v);
+}
+
+// Per-frame smooth linear gain ramp on interleaved stereo S16LE (both L and R of frame f
+// receive the exact same instantaneous gain to avoid stereo image shift / zipper noise).
+static inline void s16_stereo_apply_gain_ramp(
+        const int16_t* src, int stereoFrames, float startGain, float endGain, int16_t* dst) {
+    if (stereoFrames <= 0) return;
+    if (startGain == endGain) {
+        s16_apply_gain(src, stereoFrames * 2, startGain, dst);
+        return;
+    }
+
+    const float step = (endGain - startGain) / static_cast<float>(stereoFrames);
+    int f = 0;
+
+#if defined(LIBRESPOT_USE_NEON)
+    // Process 4 stereo frames (8 samples) per iteration: [g0,g0, g1,g1] and [g2,g2, g3,g3]
+    const float g0Init[4] = { startGain, startGain, startGain + step, startGain + step };
+    const float g1Init[4] = { startGain + 2.0f * step, startGain + 2.0f * step,
+                              startGain + 3.0f * step, startGain + 3.0f * step };
+    float32x4_t vg0 = vld1q_f32(g0Init);
+    float32x4_t vg1 = vld1q_f32(g1Init);
+    const float32x4_t vstep4 = vdupq_n_f32(4.0f * step);
+    const float32x4_t vmax = vdupq_n_f32(32767.0f);
+    const float32x4_t vmin = vdupq_n_f32(-32768.0f);
+
+    for (; f + 4 <= stereoFrames; f += 4) {
+        int16x8_t s = vld1q_s16(src + f * 2);
+        float32x4_t f0 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s))), vg0);
+        float32x4_t f1 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s))), vg1);
+        f0 = vmaxq_f32(vminq_f32(f0, vmax), vmin);
+        f1 = vmaxq_f32(vminq_f32(f1, vmax), vmin);
+        int16x8_t out = vcombine_s16(vqmovn_s32(vcvtq_s32_f32(f0)), vqmovn_s32(vcvtq_s32_f32(f1)));
+        vst1q_s16(dst + f * 2, out);
+        vg0 = vaddq_f32(vg0, vstep4);
+        vg1 = vaddq_f32(vg1, vstep4);
+    }
+#elif defined(LIBRESPOT_USE_SSE2)
+    __m128 vg0 = _mm_set_ps(startGain + step, startGain + step, startGain, startGain);
+    __m128 vg1 = _mm_set_ps(startGain + 3.0f * step, startGain + 3.0f * step,
+                            startGain + 2.0f * step, startGain + 2.0f * step);
+    const __m128 vstep4 = _mm_set1_ps(4.0f * step);
+    const __m128 vmax = _mm_set1_ps(32767.0f);
+    const __m128 vmin = _mm_set1_ps(-32768.0f);
+    const __m128i zero = _mm_setzero_si128();
+
+    for (; f + 4 <= stereoFrames; f += 4) {
+        __m128i s = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + f * 2));
+        __m128i sign = _mm_cmpgt_epi16(zero, s);
+        __m128 f0 = _mm_max_ps(_mm_min_ps(_mm_mul_ps(_mm_cvtepi32_ps(_mm_unpacklo_epi16(s, sign)), vg0), vmax), vmin);
+        __m128 f1 = _mm_max_ps(_mm_min_ps(_mm_mul_ps(_mm_cvtepi32_ps(_mm_unpackhi_epi16(s, sign)), vg1), vmax), vmin);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + f * 2),
+                _mm_packs_epi32(_mm_cvttps_epi32(f0), _mm_cvttps_epi32(f1)));
+        vg0 = _mm_add_ps(vg0, vstep4);
+        vg1 = _mm_add_ps(vg1, vstep4);
+    }
+#endif
+    for (; f < stereoFrames; ++f) {
+        float g = startGain + step * static_cast<float>(f);
+        dst[f * 2] = float_to_s16_scalar(static_cast<float>(src[f * 2]) * g);
+        dst[f * 2 + 1] = float_to_s16_scalar(static_cast<float>(src[f * 2 + 1]) * g);
+    }
+}
+
+// Single-pass dual-channel smooth-ramped crossfade mix with soft-knee peak limiting above +/-31500.
+static inline void s16_stereo_merge_gain_ramp(
+        const int16_t* a, const int16_t* b, int stereoFrames,
+        float startGa, float endGa, float startGb, float endGb, int16_t* dst) {
+    if (stereoFrames <= 0) return;
+
+    const float stepA = (endGa - startGa) / static_cast<float>(stereoFrames);
+    const float stepB = (endGb - startGb) / static_cast<float>(stereoFrames);
+    int f = 0;
+
+#if defined(LIBRESPOT_USE_NEON)
+    const float a0Init[4] = { startGa, startGa, startGa + stepA, startGa + stepA };
+    const float a1Init[4] = { startGa + 2.0f * stepA, startGa + 2.0f * stepA,
+                              startGa + 3.0f * stepA, startGa + 3.0f * stepA };
+    const float b0Init[4] = { startGb, startGb, startGb + stepB, startGb + stepB };
+    const float b1Init[4] = { startGb + 2.0f * stepB, startGb + 2.0f * stepB,
+                              startGb + 3.0f * stepB, startGb + 3.0f * stepB };
+    float32x4_t vga0 = vld1q_f32(a0Init);
+    float32x4_t vga1 = vld1q_f32(a1Init);
+    float32x4_t vgb0 = vld1q_f32(b0Init);
+    float32x4_t vgb1 = vld1q_f32(b1Init);
+    const float32x4_t vsa4 = vdupq_n_f32(4.0f * stepA);
+    const float32x4_t vsb4 = vdupq_n_f32(4.0f * stepB);
+    const float32x4_t vknee = vdupq_n_f32(31500.0f);
+    const float32x4_t vhead = vdupq_n_f32(1267.0f);
+    const float32x4_t vmax = vdupq_n_f32(32767.0f);
+    const float32x4_t vmin = vdupq_n_f32(-32768.0f);
+
+    auto softLimit4 = [&](float32x4_t v) -> float32x4_t {
+        float32x4_t av = vabsq_f32(v);
+        uint32x4_t over = vcgtq_f32(av, vknee);
+        // Fast path: skip soft-knee math completely when all 4 lanes are within [-31500, 31500]
+#if defined(__aarch64__)
+        if (vmaxvq_u32(over) == 0) return v;
+#else
+        uint32x2_t o2 = vorr_u32(vget_low_u32(over), vget_high_u32(over));
+        if ((vget_lane_u32(o2, 0) | vget_lane_u32(o2, 1)) == 0) return v;
+#endif
+        float32x4_t d = vsubq_f32(av, vknee);
+        float32x4_t denom = vaddq_f32(vhead, d);
+        // Reciprocal with 1 Newton-Raphson refinement step (accurate to ~23 bits)
+        float32x4_t recip = vrecpeq_f32(denom);
+        recip = vmulq_f32(vrecpsq_f32(denom, recip), recip);
+        float32x4_t lim = vaddq_f32(vknee, vmulq_f32(vmulq_f32(vhead, d), recip));
+        uint32x4_t isNeg = vcltq_f32(v, vdupq_n_f32(0.0f));
+        float32x4_t signedLim = vbslq_f32(isNeg, vnegq_f32(lim), lim);
+        float32x4_t res = vbslq_f32(over, signedLim, v);
+        return vmaxq_f32(vminq_f32(res, vmax), vmin);
+    };
+
+    for (; f + 4 <= stereoFrames; f += 4) {
+        int16x8_t sa = vld1q_s16(a + f * 2);
+        int16x8_t sb = vld1q_s16(b + f * 2);
+        float32x4_t m0 = vmlaq_f32(
+                vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(sa))), vga0),
+                vcvtq_f32_s32(vmovl_s16(vget_low_s16(sb))), vgb0);
+        float32x4_t m1 = vmlaq_f32(
+                vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(sa))), vga1),
+                vcvtq_f32_s32(vmovl_s16(vget_high_s16(sb))), vgb1);
+        m0 = softLimit4(m0);
+        m1 = softLimit4(m1);
+        int16x8_t out = vcombine_s16(vqmovn_s32(vcvtq_s32_f32(m0)), vqmovn_s32(vcvtq_s32_f32(m1)));
+        vst1q_s16(dst + f * 2, out);
+        vga0 = vaddq_f32(vga0, vsa4);
+        vga1 = vaddq_f32(vga1, vsa4);
+        vgb0 = vaddq_f32(vgb0, vsb4);
+        vgb1 = vaddq_f32(vgb1, vsb4);
+    }
+#elif defined(LIBRESPOT_USE_SSE2)
+    __m128 vga0 = _mm_set_ps(startGa + stepA, startGa + stepA, startGa, startGa);
+    __m128 vga1 = _mm_set_ps(startGa + 3.0f * stepA, startGa + 3.0f * stepA,
+                             startGa + 2.0f * stepA, startGa + 2.0f * stepA);
+    __m128 vgb0 = _mm_set_ps(startGb + stepB, startGb + stepB, startGb, startGb);
+    __m128 vgb1 = _mm_set_ps(startGb + 3.0f * stepB, startGb + 3.0f * stepB,
+                             startGb + 2.0f * stepB, startGb + 2.0f * stepB);
+    const __m128 vsa4 = _mm_set1_ps(4.0f * stepA);
+    const __m128 vsb4 = _mm_set1_ps(4.0f * stepB);
+    const __m128 vknee = _mm_set1_ps(31500.0f);
+    const __m128 vhead = _mm_set1_ps(1267.0f);
+    const __m128 vmax = _mm_set1_ps(32767.0f);
+    const __m128 vmin = _mm_set1_ps(-32768.0f);
+    const __m128 signMask = _mm_set1_ps(-0.0f);
+    const __m128i zero = _mm_setzero_si128();
+
+    auto softLimit4 = [&](__m128 v) -> __m128 {
+        __m128 av = _mm_andnot_ps(signMask, v);
+        __m128 over = _mm_cmpgt_ps(av, vknee);
+        if (_mm_movemask_ps(over) == 0) return v;
+        __m128 d = _mm_sub_ps(av, vknee);
+        __m128 lim = _mm_add_ps(vknee, _mm_div_ps(_mm_mul_ps(vhead, d), _mm_add_ps(vhead, d)));
+        __m128 signedLim = _mm_or_ps(lim, _mm_and_ps(signMask, v));
+        __m128 res = _mm_or_ps(_mm_and_ps(over, signedLim), _mm_andnot_ps(over, v));
+        return _mm_max_ps(_mm_min_ps(res, vmax), vmin);
+    };
+
+    for (; f + 4 <= stereoFrames; f += 4) {
+        __m128i sa = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a + f * 2));
+        __m128i sb = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + f * 2));
+        __m128i sgnA = _mm_cmpgt_epi16(zero, sa);
+        __m128i sgnB = _mm_cmpgt_epi16(zero, sb);
+        __m128 m0 = _mm_add_ps(
+                _mm_mul_ps(_mm_cvtepi32_ps(_mm_unpacklo_epi16(sa, sgnA)), vga0),
+                _mm_mul_ps(_mm_cvtepi32_ps(_mm_unpacklo_epi16(sb, sgnB)), vgb0));
+        __m128 m1 = _mm_add_ps(
+                _mm_mul_ps(_mm_cvtepi32_ps(_mm_unpackhi_epi16(sa, sgnA)), vga1),
+                _mm_mul_ps(_mm_cvtepi32_ps(_mm_unpackhi_epi16(sb, sgnB)), vgb1));
+        m0 = softLimit4(m0);
+        m1 = softLimit4(m1);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + f * 2),
+                _mm_packs_epi32(_mm_cvttps_epi32(m0), _mm_cvttps_epi32(m1)));
+        vga0 = _mm_add_ps(vga0, vsa4);
+        vga1 = _mm_add_ps(vga1, vsa4);
+        vgb0 = _mm_add_ps(vgb0, vsb4);
+        vgb1 = _mm_add_ps(vgb1, vsb4);
+    }
+#endif
+    for (; f < stereoFrames; ++f) {
+        float ga = startGa + stepA * static_cast<float>(f);
+        float gb = startGb + stepB * static_cast<float>(f);
+        dst[f * 2] = soft_limit_s16_scalar(static_cast<float>(a[f * 2]) * ga + static_cast<float>(b[f * 2]) * gb);
+        dst[f * 2 + 1] = soft_limit_s16_scalar(static_cast<float>(a[f * 2 + 1]) * ga + static_cast<float>(b[f * 2 + 1]) * gb);
+    }
+}
+
 }  // namespace librespot
 
 #endif  // LIBRESPOT_PCM_CONVERT_H

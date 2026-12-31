@@ -17,6 +17,7 @@
 package xyz.gianlu.librespot.crypto;
 
 import org.jetbrains.annotations.NotNull;
+import xyz.gianlu.librespot.audio.decoders.NativeDecoders;
 import xyz.gianlu.librespot.common.Utils;
 
 import java.io.DataInputStream;
@@ -31,23 +32,71 @@ import java.util.concurrent.atomic.AtomicInteger;
  * @author Gianlu
  */
 public class CipherPair {
+    private static final int INITIAL_SEND_BUF_SIZE = 512;
+
+    private final Object sendLock = new Object();
+    private final Object recvLock = new Object();
+    private final ByteBuffer nativeState;
     private final Shannon sendCipher;
     private final Shannon recvCipher;
     private final AtomicInteger sendNonce;
     private final AtomicInteger recvNonce;
 
-    public CipherPair(byte[] sendKey, byte[] recvKey) {
-        sendCipher = new Shannon();
-        sendCipher.key(sendKey);
-        sendNonce = new AtomicInteger(0);
+    private byte[] sendFrameBuf;
+    private final byte[] recvHeaderBuf = new byte[3];
+    private final byte[] recvMacBuf = new byte[4];
 
-        recvCipher = new Shannon();
-        recvCipher.key(recvKey);
+    public CipherPair(byte[] sendKey, byte[] recvKey) {
+        this(sendKey, recvKey, NativeDecoders.isAvailable());
+    }
+
+    /**
+     * Package-private constructor allowing parity tests/benchmarks to force pure-Java or native mode.
+     */
+    CipherPair(byte[] sendKey, byte[] recvKey, boolean useNative) {
+        sendNonce = new AtomicInteger(0);
         recvNonce = new AtomicInteger(0);
+
+        if (useNative && NativeDecoders.isAvailable()) {
+            nativeState = ByteBuffer.allocateDirect(NativeDecoders.SHANNON_STATE_STRIDE * 2);
+            NativeDecoders.nativeShannonKey(nativeState, 0, sendKey);
+            NativeDecoders.nativeShannonKey(nativeState, NativeDecoders.SHANNON_STATE_STRIDE, recvKey);
+            sendCipher = null;
+            recvCipher = null;
+            sendFrameBuf = new byte[INITIAL_SEND_BUF_SIZE];
+        } else {
+            nativeState = null;
+            sendCipher = new Shannon(false);
+            sendCipher.key(sendKey);
+            recvCipher = new Shannon(false);
+            recvCipher.key(recvKey);
+            sendFrameBuf = null;
+        }
+    }
+
+    boolean isNative() {
+        return nativeState != null;
     }
 
     public void sendEncoded(OutputStream out, byte cmd, byte[] payload) throws IOException {
-        synchronized (sendCipher) {
+        if (nativeState != null) {
+            synchronized (sendLock) {
+                int payloadLen = payload.length;
+                int frameLen = 3 + payloadLen + 4;
+                if (sendFrameBuf.length < frameLen) {
+                    sendFrameBuf = new byte[Math.max(frameLen, sendFrameBuf.length * 2)];
+                }
+                if (!NativeDecoders.nativeCipherPairEncryptPacket(
+                        nativeState, sendNonce.getAndIncrement(), cmd, payload, payloadLen, sendFrameBuf)) {
+                    throw new IOException("Native Shannon packet encryption failed");
+                }
+                out.write(sendFrameBuf, 0, frameLen);
+                out.flush();
+            }
+            return;
+        }
+
+        synchronized (sendLock) {
             sendCipher.nonce(Utils.toByteArray(sendNonce.getAndIncrement()));
 
             ByteBuffer buffer = ByteBuffer.allocate(1 + 2 + payload.length);
@@ -69,7 +118,34 @@ public class CipherPair {
 
     @NotNull
     public Packet receiveEncoded(DataInputStream in) throws IOException, GeneralSecurityException {
-        synchronized (recvCipher) {
+        if (nativeState != null) {
+            synchronized (recvLock) {
+                in.readFully(recvHeaderBuf, 0, 3);
+                int hdr = NativeDecoders.nativeCipherPairDecryptHeader(
+                        nativeState, recvNonce.getAndIncrement(), recvHeaderBuf);
+                if (hdr < 0) {
+                    throw new IOException("Native Shannon header decryption failed");
+                }
+
+                byte cmd = (byte) ((hdr >>> 16) & 0xFF);
+                int payloadLength = hdr & 0xFFFF;
+
+                byte[] payloadBytes = new byte[payloadLength];
+                if (payloadLength > 0) {
+                    in.readFully(payloadBytes);
+                }
+
+                in.readFully(recvMacBuf, 0, 4);
+                if (!NativeDecoders.nativeCipherPairDecryptPayloadAndVerifyMac(
+                        nativeState, payloadBytes, payloadLength, recvMacBuf)) {
+                    throw new GeneralSecurityException("MACs don't match!");
+                }
+
+                return new Packet(cmd, payloadBytes);
+            }
+        }
+
+        synchronized (recvLock) {
             recvCipher.nonce(Utils.toByteArray(recvNonce.getAndIncrement()));
 
             byte[] headerBytes = new byte[3];

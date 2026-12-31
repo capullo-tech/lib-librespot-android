@@ -29,6 +29,7 @@ import xyz.gianlu.librespot.audio.HaltListener;
 import xyz.gianlu.librespot.audio.NormalizationData;
 import xyz.gianlu.librespot.audio.PlayableContentFeeder;
 import xyz.gianlu.librespot.audio.PlayableContentFeeder.LoadedStream;
+import xyz.gianlu.librespot.audio.format.SuperAudioFormat;
 import xyz.gianlu.librespot.common.Utils;
 import xyz.gianlu.librespot.core.Session;
 
@@ -66,9 +67,18 @@ public final class CdnFeedHelper {
         CdnManager.Streamer streamer = session.cdn().streamFile(file, keyFuture, url, haltListener);
         int audioKeyTime = (int) (System.currentTimeMillis() - start);
         InputStream in = streamer.stream();
+        NormalizationData normalizationData = readSpotifyHeaderIfPresent(file, in);
+        return new LoadedStream(track, streamer, normalizationData, new PlayableContentFeeder.Metrics(file.getFileId(), preload, preload ? -1 : audioKeyTime));
+    }
+
+    private static @Nullable NormalizationData readSpotifyHeaderIfPresent(@NotNull Metadata.AudioFile file, @NotNull InputStream in) throws IOException {
+        SuperAudioFormat fmt = SuperAudioFormat.get(file.getFormat());
+        if (fmt == SuperAudioFormat.AAC || fmt == SuperAudioFormat.EXTENDED_AAC) {
+            return null;
+        }
         NormalizationData normalizationData = NormalizationData.read(in);
         if (in.skip(0xa7) != 0xa7) throw new IOException("Couldn't skip 0xa7 bytes!");
-        return new LoadedStream(track, streamer, normalizationData, new PlayableContentFeeder.Metrics(file.getFileId(), preload, preload ? -1 : audioKeyTime));
+        return normalizationData;
     }
 
     public static @NotNull LoadedStream loadTrack(@NotNull Session session, Metadata.@NotNull Track track, Metadata.@NotNull AudioFile file,
@@ -100,8 +110,7 @@ public final class CdnFeedHelper {
         CdnManager.Streamer streamer = session.cdn().streamFile(file, keyFuture, url, haltListener);
         int audioKeyTime = (int) (System.currentTimeMillis() - start);
         InputStream in = streamer.stream();
-        NormalizationData normalizationData = NormalizationData.read(in);
-        if (in.skip(0xa7) != 0xa7) throw new IOException("Couldn't skip 0xa7 bytes!");
+        NormalizationData normalizationData = readSpotifyHeaderIfPresent(file, in);
         return new LoadedStream(episode, streamer, normalizationData, new PlayableContentFeeder.Metrics(file.getFileId(), false, audioKeyTime));
     }
 

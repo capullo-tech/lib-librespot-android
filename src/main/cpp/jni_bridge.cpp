@@ -10,6 +10,7 @@
 #include "native_cache.h"
 #include "native_chunk_store.h"
 #include "native_decoder.h"
+#include "native_shannon.h"
 #include "stream_reader.h"
 
 namespace {
@@ -30,6 +31,16 @@ librespot::NativeCacheJournal* fromJournalHandle(jlong handle) {
 
 librespot::NativeChunkStore* fromChunkStoreHandle(jlong handle) {
     return reinterpret_cast<librespot::NativeChunkStore*>(static_cast<uintptr_t>(handle));
+}
+
+librespot::NativeShannonState* shannonStateFromBuffer(JNIEnv* env, jobject stateBuf, jint stateOffset) {
+    if (stateBuf == nullptr || stateOffset < 0) return nullptr;
+    auto* base = static_cast<uint8_t*>(env->GetDirectBufferAddress(stateBuf));
+    jlong cap = env->GetDirectBufferCapacity(stateBuf);
+    if (base == nullptr || cap < static_cast<jlong>(stateOffset) + static_cast<jlong>(librespot::kShannonStateStride)) {
+        return nullptr;
+    }
+    return reinterpret_cast<librespot::NativeShannonState*>(base + stateOffset);
 }
 
 bool toStdString(JNIEnv* env, jstring jstr, std::string& out) {
@@ -86,6 +97,10 @@ Java_xyz_gianlu_librespot_audio_decoders_NativeDecoders_nativeOpen(
             break;
         case librespot::CodecType::FLAC:
             decoder = librespot::createFlacDecoder(
+                    env, baseOffset, totalStreamSize, normalizationFactor, durationMs);
+            break;
+        case librespot::CodecType::AAC:
+            decoder = librespot::createAacDecoder(
                     env, baseOffset, totalStreamSize, normalizationFactor, durationMs);
             break;
         default:
@@ -225,7 +240,19 @@ Java_xyz_gianlu_librespot_audio_decoders_NativeDecoders_nativeMixerSetEnabled(
     auto* mixer = fromMixerHandle(mixerHandle);
     if (mixer != nullptr) {
         mixer->setChannelEnabled(ch, enabled == JNI_TRUE,
-                                 static_cast<librespot::ChannelConversion>(conversionMode));
+                                 static_cast<librespot::ChannelConversion>(conversionMode), 0, 0);
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_xyz_gianlu_librespot_audio_decoders_NativeDecoders_nativeMixerSetChannelFormat(
+        JNIEnv*, jclass, jlong mixerHandle, jint ch, jboolean enabled, jint conversionMode,
+        jint inSampleRate, jint outSampleRate) {
+    auto* mixer = fromMixerHandle(mixerHandle);
+    if (mixer != nullptr) {
+        mixer->setChannelEnabled(ch, enabled == JNI_TRUE,
+                                 static_cast<librespot::ChannelConversion>(conversionMode),
+                                 inSampleRate, outSampleRate);
     }
 }
 
@@ -683,6 +710,242 @@ Java_xyz_gianlu_librespot_audio_decoders_NativeDecoders_nativeChunkStoreResident
         JNIEnv*, jclass, jlong handle) {
     auto* store = fromChunkStoreHandle(handle);
     return store != nullptr ? store->residentCount() : 0;
+}
+
+// --- Native Shannon + CipherPair JNI entrypoints ---
+
+JNIEXPORT void JNICALL
+Java_xyz_gianlu_librespot_audio_decoders_NativeDecoders_nativeShannonKey(
+        JNIEnv* env, jclass, jobject stateBuf, jint stateOffset, jbyteArray key) {
+    auto* st = shannonStateFromBuffer(env, stateBuf, stateOffset);
+    if (st == nullptr || key == nullptr) return;
+    jsize len = env->GetArrayLength(key);
+    if (len < 0) return;
+    uint8_t stackKey[64];
+    std::vector<uint8_t> heapKey;
+    uint8_t* ptr = stackKey;
+    if (static_cast<size_t>(len) > sizeof(stackKey)) {
+        heapKey.resize(static_cast<size_t>(len));
+        ptr = heapKey.data();
+    }
+    if (len > 0) {
+        env->GetByteArrayRegion(key, 0, len, reinterpret_cast<jbyte*>(ptr));
+        if (env->ExceptionCheck()) { env->ExceptionClear(); return; }
+    }
+    librespot::shannonKey(st, ptr, static_cast<size_t>(len));
+}
+
+JNIEXPORT void JNICALL
+Java_xyz_gianlu_librespot_audio_decoders_NativeDecoders_nativeShannonNonce(
+        JNIEnv* env, jclass, jobject stateBuf, jint stateOffset, jbyteArray nonce) {
+    auto* st = shannonStateFromBuffer(env, stateBuf, stateOffset);
+    if (st == nullptr || nonce == nullptr) return;
+    jsize len = env->GetArrayLength(nonce);
+    if (len < 0) return;
+    uint8_t stackNonce[32];
+    std::vector<uint8_t> heapNonce;
+    uint8_t* ptr = stackNonce;
+    if (static_cast<size_t>(len) > sizeof(stackNonce)) {
+        heapNonce.resize(static_cast<size_t>(len));
+        ptr = heapNonce.data();
+    }
+    if (len > 0) {
+        env->GetByteArrayRegion(nonce, 0, len, reinterpret_cast<jbyte*>(ptr));
+        if (env->ExceptionCheck()) { env->ExceptionClear(); return; }
+    }
+    librespot::shannonNonce(st, ptr, static_cast<size_t>(len));
+}
+
+JNIEXPORT void JNICALL
+Java_xyz_gianlu_librespot_audio_decoders_NativeDecoders_nativeShannonStream(
+        JNIEnv* env, jclass, jobject stateBuf, jint stateOffset, jbyteArray buf, jint len) {
+    auto* st = shannonStateFromBuffer(env, stateBuf, stateOffset);
+    if (st == nullptr || buf == nullptr || len <= 0) return;
+    constexpr jint kStack = 4096;
+    uint8_t stackBuf[kStack];
+    std::vector<uint8_t> heapBuf;
+    uint8_t* ptr = stackBuf;
+    if (len > kStack) {
+        heapBuf.resize(static_cast<size_t>(len));
+        ptr = heapBuf.data();
+    }
+    env->GetByteArrayRegion(buf, 0, len, reinterpret_cast<jbyte*>(ptr));
+    if (env->ExceptionCheck()) { env->ExceptionClear(); return; }
+    librespot::shannonStream(st, ptr, static_cast<size_t>(len));
+    env->SetByteArrayRegion(buf, 0, len, reinterpret_cast<const jbyte*>(ptr));
+    if (env->ExceptionCheck()) env->ExceptionClear();
+}
+
+JNIEXPORT void JNICALL
+Java_xyz_gianlu_librespot_audio_decoders_NativeDecoders_nativeShannonMacOnly(
+        JNIEnv* env, jclass, jobject stateBuf, jint stateOffset, jbyteArray buf, jint len) {
+    auto* st = shannonStateFromBuffer(env, stateBuf, stateOffset);
+    if (st == nullptr || buf == nullptr || len <= 0) return;
+    constexpr jint kStack = 4096;
+    uint8_t stackBuf[kStack];
+    std::vector<uint8_t> heapBuf;
+    uint8_t* ptr = stackBuf;
+    if (len > kStack) {
+        heapBuf.resize(static_cast<size_t>(len));
+        ptr = heapBuf.data();
+    }
+    env->GetByteArrayRegion(buf, 0, len, reinterpret_cast<jbyte*>(ptr));
+    if (env->ExceptionCheck()) { env->ExceptionClear(); return; }
+    librespot::shannonMacOnly(st, ptr, static_cast<size_t>(len));
+}
+
+JNIEXPORT void JNICALL
+Java_xyz_gianlu_librespot_audio_decoders_NativeDecoders_nativeShannonEncrypt(
+        JNIEnv* env, jclass, jobject stateBuf, jint stateOffset, jbyteArray buf, jint len) {
+    auto* st = shannonStateFromBuffer(env, stateBuf, stateOffset);
+    if (st == nullptr || buf == nullptr || len <= 0) return;
+    constexpr jint kStack = 4096;
+    uint8_t stackBuf[kStack];
+    std::vector<uint8_t> heapBuf;
+    uint8_t* ptr = stackBuf;
+    if (len > kStack) {
+        heapBuf.resize(static_cast<size_t>(len));
+        ptr = heapBuf.data();
+    }
+    env->GetByteArrayRegion(buf, 0, len, reinterpret_cast<jbyte*>(ptr));
+    if (env->ExceptionCheck()) { env->ExceptionClear(); return; }
+    librespot::shannonEncrypt(st, ptr, static_cast<size_t>(len));
+    env->SetByteArrayRegion(buf, 0, len, reinterpret_cast<const jbyte*>(ptr));
+    if (env->ExceptionCheck()) env->ExceptionClear();
+}
+
+JNIEXPORT void JNICALL
+Java_xyz_gianlu_librespot_audio_decoders_NativeDecoders_nativeShannonDecrypt(
+        JNIEnv* env, jclass, jobject stateBuf, jint stateOffset, jbyteArray buf, jint len) {
+    auto* st = shannonStateFromBuffer(env, stateBuf, stateOffset);
+    if (st == nullptr || buf == nullptr || len <= 0) return;
+    constexpr jint kStack = 4096;
+    uint8_t stackBuf[kStack];
+    std::vector<uint8_t> heapBuf;
+    uint8_t* ptr = stackBuf;
+    if (len > kStack) {
+        heapBuf.resize(static_cast<size_t>(len));
+        ptr = heapBuf.data();
+    }
+    env->GetByteArrayRegion(buf, 0, len, reinterpret_cast<jbyte*>(ptr));
+    if (env->ExceptionCheck()) { env->ExceptionClear(); return; }
+    librespot::shannonDecrypt(st, ptr, static_cast<size_t>(len));
+    env->SetByteArrayRegion(buf, 0, len, reinterpret_cast<const jbyte*>(ptr));
+    if (env->ExceptionCheck()) env->ExceptionClear();
+}
+
+JNIEXPORT void JNICALL
+Java_xyz_gianlu_librespot_audio_decoders_NativeDecoders_nativeShannonFinish(
+        JNIEnv* env, jclass, jobject stateBuf, jint stateOffset, jbyteArray macOut, jint len) {
+    auto* st = shannonStateFromBuffer(env, stateBuf, stateOffset);
+    if (st == nullptr || macOut == nullptr || len <= 0) return;
+    uint8_t stackMac[32];
+    std::vector<uint8_t> heapMac;
+    uint8_t* ptr = stackMac;
+    if (static_cast<size_t>(len) > sizeof(stackMac)) {
+        heapMac.resize(static_cast<size_t>(len));
+        ptr = heapMac.data();
+    }
+    librespot::shannonFinish(st, ptr, static_cast<size_t>(len));
+    env->SetByteArrayRegion(macOut, 0, len, reinterpret_cast<const jbyte*>(ptr));
+    if (env->ExceptionCheck()) env->ExceptionClear();
+}
+
+JNIEXPORT jboolean JNICALL
+Java_xyz_gianlu_librespot_audio_decoders_NativeDecoders_nativeCipherPairEncryptPacket(
+        JNIEnv* env, jclass, jobject stateBuf, jint nonce, jbyte cmd,
+        jbyteArray payload, jint payloadLen, jbyteArray outFrame) {
+    auto* sendSt = shannonStateFromBuffer(env, stateBuf, 0);
+    if (sendSt == nullptr || outFrame == nullptr || payloadLen < 0 || payloadLen > 65535) {
+        return JNI_FALSE;
+    }
+    const jint frameLen = 3 + payloadLen + 4;
+    if (env->GetArrayLength(outFrame) < frameLen) return JNI_FALSE;
+
+    constexpr jint kStackFrame = 4096 + 7;
+    uint8_t stackBuf[kStackFrame];
+    std::vector<uint8_t> heapBuf;
+    uint8_t* frame = stackBuf;
+    if (frameLen > kStackFrame) {
+        heapBuf.resize(static_cast<size_t>(frameLen));
+        frame = heapBuf.data();
+    }
+
+    frame[0] = static_cast<uint8_t>(cmd);
+    frame[1] = static_cast<uint8_t>((payloadLen >> 8) & 0xFF);
+    frame[2] = static_cast<uint8_t>(payloadLen & 0xFF);
+    if (payloadLen > 0) {
+        if (payload == nullptr) return JNI_FALSE;
+        env->GetByteArrayRegion(payload, 0, payloadLen, reinterpret_cast<jbyte*>(frame + 3));
+        if (env->ExceptionCheck()) { env->ExceptionClear(); return JNI_FALSE; }
+    }
+
+    librespot::shannonNonceU32Be(sendSt, static_cast<uint32_t>(nonce));
+    librespot::shannonEncrypt(sendSt, frame, static_cast<size_t>(3 + payloadLen));
+    librespot::shannonFinish(sendSt, frame + 3 + payloadLen, 4);
+
+    env->SetByteArrayRegion(outFrame, 0, frameLen, reinterpret_cast<const jbyte*>(frame));
+    if (env->ExceptionCheck()) { env->ExceptionClear(); return JNI_FALSE; }
+    return JNI_TRUE;
+}
+
+JNIEXPORT jint JNICALL
+Java_xyz_gianlu_librespot_audio_decoders_NativeDecoders_nativeCipherPairDecryptHeader(
+        JNIEnv* env, jclass, jobject stateBuf, jint nonce, jbyteArray header3) {
+    auto* recvSt = shannonStateFromBuffer(
+            env, stateBuf, static_cast<jint>(librespot::kShannonStateStride));
+    if (recvSt == nullptr || header3 == nullptr) return -1;
+
+    uint8_t hdr[3];
+    env->GetByteArrayRegion(header3, 0, 3, reinterpret_cast<jbyte*>(hdr));
+    if (env->ExceptionCheck()) { env->ExceptionClear(); return -1; }
+
+    librespot::shannonNonceU32Be(recvSt, static_cast<uint32_t>(nonce));
+    librespot::shannonDecrypt(recvSt, hdr, 3);
+
+    return (static_cast<jint>(hdr[0]) << 16) |
+           (static_cast<jint>(hdr[1]) << 8) |
+           static_cast<jint>(hdr[2]);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_xyz_gianlu_librespot_audio_decoders_NativeDecoders_nativeCipherPairDecryptPayloadAndVerifyMac(
+        JNIEnv* env, jclass, jobject stateBuf, jbyteArray payload, jint payloadLen, jbyteArray wireMac4) {
+    auto* recvSt = shannonStateFromBuffer(
+            env, stateBuf, static_cast<jint>(librespot::kShannonStateStride));
+    if (recvSt == nullptr || wireMac4 == nullptr || payloadLen < 0) return JNI_FALSE;
+
+    if (payloadLen > 0) {
+        if (payload == nullptr) return JNI_FALSE;
+        constexpr jint kStack = 4096;
+        uint8_t stackBuf[kStack];
+        std::vector<uint8_t> heapBuf;
+        uint8_t* ptr = stackBuf;
+        if (payloadLen > kStack) {
+            heapBuf.resize(static_cast<size_t>(payloadLen));
+            ptr = heapBuf.data();
+        }
+        env->GetByteArrayRegion(payload, 0, payloadLen, reinterpret_cast<jbyte*>(ptr));
+        if (env->ExceptionCheck()) { env->ExceptionClear(); return JNI_FALSE; }
+        librespot::shannonDecrypt(recvSt, ptr, static_cast<size_t>(payloadLen));
+        env->SetByteArrayRegion(payload, 0, payloadLen, reinterpret_cast<const jbyte*>(ptr));
+        if (env->ExceptionCheck()) { env->ExceptionClear(); return JNI_FALSE; }
+    }
+
+    uint8_t wireMac[4];
+    env->GetByteArrayRegion(wireMac4, 0, 4, reinterpret_cast<jbyte*>(wireMac));
+    if (env->ExceptionCheck()) { env->ExceptionClear(); return JNI_FALSE; }
+
+    uint8_t expectedMac[4];
+    librespot::shannonFinish(recvSt, expectedMac, 4);
+
+    // Constant-time 4-byte MAC comparison
+    uint8_t diff = static_cast<uint8_t>(
+            (wireMac[0] ^ expectedMac[0]) |
+            (wireMac[1] ^ expectedMac[1]) |
+            (wireMac[2] ^ expectedMac[2]) |
+            (wireMac[3] ^ expectedMac[3]));
+    return diff == 0 ? JNI_TRUE : JNI_FALSE;
 }
 
 }  // extern "C"
