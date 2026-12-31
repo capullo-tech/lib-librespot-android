@@ -2,8 +2,13 @@
 #include <stdint.h>
 
 #include <algorithm>
+#include <string>
+#include <utility>
+#include <vector>
 
 #include "mixing_line.h"
+#include "native_cache.h"
+#include "native_chunk_store.h"
 #include "native_decoder.h"
 #include "stream_reader.h"
 
@@ -17,6 +22,36 @@ librespot::NativeDecoder* fromHandle(jlong handle) {
 
 librespot::NativeMixingLine* fromMixerHandle(jlong handle) {
     return reinterpret_cast<librespot::NativeMixingLine*>(static_cast<uintptr_t>(handle));
+}
+
+librespot::NativeCacheJournal* fromJournalHandle(jlong handle) {
+    return reinterpret_cast<librespot::NativeCacheJournal*>(static_cast<uintptr_t>(handle));
+}
+
+librespot::NativeChunkStore* fromChunkStoreHandle(jlong handle) {
+    return reinterpret_cast<librespot::NativeChunkStore*>(static_cast<uintptr_t>(handle));
+}
+
+bool toStdString(JNIEnv* env, jstring jstr, std::string& out) {
+    if (jstr == nullptr) return false;
+    const char* utf = env->GetStringUTFChars(jstr, nullptr);
+    if (utf == nullptr) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        return false;
+    }
+    out.assign(utf);
+    env->ReleaseStringUTFChars(jstr, utf);
+    return true;
+}
+
+void writeMd5IfRequested(JNIEnv* env, jbyteArray outMd5, const uint8_t* data, size_t len) {
+    if (outMd5 == nullptr || env->GetArrayLength(outMd5) < 16) return;
+    uint8_t digest[16];
+    librespot::nativeComputeMd5(data, len, digest);
+    env->SetByteArrayRegion(outMd5, 0, 16, reinterpret_cast<const jbyte*>(digest));
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+    }
 }
 
 }  // namespace
@@ -37,8 +72,8 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {
 JNIEXPORT jlong JNICALL
 Java_xyz_gianlu_librespot_audio_decoders_NativeDecoders_nativeOpen(
         JNIEnv* env, jclass, jint codecType, jobject javaDecoder,
-        jint baseOffset, jint totalStreamSize, jfloat normalizationFactor,
-        jint durationMs, jintArray outFormatInfo) {
+        jlong chunkStoreHandle, jint baseOffset, jint totalStreamSize,
+        jfloat normalizationFactor, jint durationMs, jintArray outFormatInfo) {
     librespot::NativeDecoder* decoder = nullptr;
     switch (static_cast<librespot::CodecType>(codecType)) {
         case librespot::CodecType::VORBIS:
@@ -58,6 +93,10 @@ Java_xyz_gianlu_librespot_audio_decoders_NativeDecoders_nativeOpen(
     }
 
     if (decoder == nullptr) return 0;
+
+    if (chunkStoreHandle != 0) {
+        decoder->attachChunkStore(fromChunkStoreHandle(chunkStoreHandle));
+    }
 
     if (!decoder->open(env, javaDecoder)) {
         decoder->close(env);
@@ -288,6 +327,362 @@ Java_xyz_gianlu_librespot_audio_decoders_NativeDecoders_nativeMixerDestroy(
         JNIEnv*, jclass, jlong mixerHandle) {
     auto* mixer = fromMixerHandle(mixerHandle);
     delete mixer;
+}
+
+// --- Native mmap CacheJournal JNI entrypoints ---
+
+JNIEXPORT jlong JNICALL
+Java_xyz_gianlu_librespot_audio_decoders_NativeDecoders_nativeJournalOpen(
+        JNIEnv* env, jclass, jstring journalPath) {
+    std::string path;
+    if (!toStdString(env, journalPath, path)) return 0;
+    auto* journal = librespot::NativeCacheJournal::open(path);
+    return static_cast<jlong>(reinterpret_cast<uintptr_t>(journal));
+}
+
+JNIEXPORT void JNICALL
+Java_xyz_gianlu_librespot_audio_decoders_NativeDecoders_nativeJournalClose(
+        JNIEnv*, jclass, jlong handle) {
+    auto* journal = fromJournalHandle(handle);
+    if (journal == nullptr) return;
+    journal->close();
+    delete journal;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_xyz_gianlu_librespot_audio_decoders_NativeDecoders_nativeJournalCreateIfNeeded(
+        JNIEnv* env, jclass, jlong handle, jstring streamId) {
+    auto* journal = fromJournalHandle(handle);
+    std::string id;
+    if (journal == nullptr || !toStdString(env, streamId, id)) return JNI_FALSE;
+    return journal->createIfNeeded(id) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jint JNICALL
+Java_xyz_gianlu_librespot_audio_decoders_NativeDecoders_nativeJournalHasChunk(
+        JNIEnv* env, jclass, jlong handle, jstring streamId, jint chunkIndex) {
+    auto* journal = fromJournalHandle(handle);
+    std::string id;
+    if (journal == nullptr || !toStdString(env, streamId, id)) return -1;
+    return journal->hasChunk(id, chunkIndex);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_xyz_gianlu_librespot_audio_decoders_NativeDecoders_nativeJournalSetChunk(
+        JNIEnv* env, jclass, jlong handle, jstring streamId, jint chunkIndex, jboolean val) {
+    auto* journal = fromJournalHandle(handle);
+    std::string id;
+    if (journal == nullptr || !toStdString(env, streamId, id)) return JNI_FALSE;
+    return journal->setChunk(id, chunkIndex, val == JNI_TRUE) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jstring JNICALL
+Java_xyz_gianlu_librespot_audio_decoders_NativeDecoders_nativeJournalGetHeaderHex(
+        JNIEnv* env, jclass, jlong handle, jstring streamId, jint headerId) {
+    auto* journal = fromJournalHandle(handle);
+    std::string id;
+    if (journal == nullptr || !toStdString(env, streamId, id)) return nullptr;
+    std::string hex;
+    if (!journal->getHeaderHex(id, static_cast<uint8_t>(headerId & 0xFF), hex)) {
+        return nullptr;
+    }
+    return env->NewStringUTF(hex.c_str());
+}
+
+JNIEXPORT jboolean JNICALL
+Java_xyz_gianlu_librespot_audio_decoders_NativeDecoders_nativeJournalSetHeaderHex(
+        JNIEnv* env, jclass, jlong handle, jstring streamId, jint headerId, jstring hexValue) {
+    auto* journal = fromJournalHandle(handle);
+    std::string id;
+    std::string hex;
+    if (journal == nullptr || !toStdString(env, streamId, id) || !toStdString(env, hexValue, hex)) {
+        return JNI_FALSE;
+    }
+    return journal->setHeaderHex(id, static_cast<uint8_t>(headerId & 0xFF), hex) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jobjectArray JNICALL
+Java_xyz_gianlu_librespot_audio_decoders_NativeDecoders_nativeJournalGetAllHeadersHex(
+        JNIEnv* env, jclass, jlong handle, jstring streamId) {
+    auto* journal = fromJournalHandle(handle);
+    std::string id;
+    if (journal == nullptr || !toStdString(env, streamId, id)) return nullptr;
+
+    std::vector<std::pair<uint8_t, std::string>> headers;
+    if (!journal->getAllHeadersHex(id, headers)) return nullptr;
+
+    jclass stringClass = env->FindClass("java/lang/String");
+    if (stringClass == nullptr) return nullptr;
+
+    // Alternating pairs: [id_decimal_str, hex_value_str, ...]
+    jobjectArray arr = env->NewObjectArray(static_cast<jsize>(headers.size() * 2), stringClass, nullptr);
+    env->DeleteLocalRef(stringClass);
+    if (arr == nullptr) return nullptr;
+
+    for (size_t i = 0; i < headers.size(); ++i) {
+        std::string idStr = std::to_string(static_cast<int>(headers[i].first));
+        jstring jId = env->NewStringUTF(idStr.c_str());
+        jstring jHex = env->NewStringUTF(headers[i].second.c_str());
+        env->SetObjectArrayElement(arr, static_cast<jsize>(i * 2), jId);
+        env->SetObjectArrayElement(arr, static_cast<jsize>(i * 2 + 1), jHex);
+        env->DeleteLocalRef(jId);
+        env->DeleteLocalRef(jHex);
+    }
+    return arr;
+}
+
+JNIEXPORT jobjectArray JNICALL
+Java_xyz_gianlu_librespot_audio_decoders_NativeDecoders_nativeJournalGetEntries(
+        JNIEnv* env, jclass, jlong handle) {
+    auto* journal = fromJournalHandle(handle);
+    if (journal == nullptr) return nullptr;
+
+    std::vector<std::string> entries = journal->getEntries();
+    jclass stringClass = env->FindClass("java/lang/String");
+    if (stringClass == nullptr) return nullptr;
+
+    jobjectArray arr = env->NewObjectArray(static_cast<jsize>(entries.size()), stringClass, nullptr);
+    env->DeleteLocalRef(stringClass);
+    if (arr == nullptr) return nullptr;
+
+    for (size_t i = 0; i < entries.size(); ++i) {
+        jstring s = env->NewStringUTF(entries[i].c_str());
+        env->SetObjectArrayElement(arr, static_cast<jsize>(i), s);
+        env->DeleteLocalRef(s);
+    }
+    return arr;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_xyz_gianlu_librespot_audio_decoders_NativeDecoders_nativeJournalRemove(
+        JNIEnv* env, jclass, jlong handle, jstring streamId) {
+    auto* journal = fromJournalHandle(handle);
+    std::string id;
+    if (journal == nullptr || !toStdString(env, streamId, id)) return JNI_FALSE;
+    return journal->remove(id) ? JNI_TRUE : JNI_FALSE;
+}
+
+// --- Native POSIX Cache File I/O + MD5 JNI entrypoints ---
+
+JNIEXPORT jint JNICALL
+Java_xyz_gianlu_librespot_audio_decoders_NativeDecoders_nativeCacheFileOpen(
+        JNIEnv* env, jclass, jstring path) {
+    std::string p;
+    if (!toStdString(env, path, p)) return -1;
+    return librespot::nativeCacheFileOpen(p);
+}
+
+JNIEXPORT void JNICALL
+Java_xyz_gianlu_librespot_audio_decoders_NativeDecoders_nativeCacheFileClose(
+        JNIEnv*, jclass, jint fd) {
+    librespot::nativeCacheFileClose(fd);
+}
+
+JNIEXPORT jlong JNICALL
+Java_xyz_gianlu_librespot_audio_decoders_NativeDecoders_nativeCacheFileLength(
+        JNIEnv*, jclass, jint fd) {
+    return librespot::nativeCacheFileLength(fd);
+}
+
+JNIEXPORT jint JNICALL
+Java_xyz_gianlu_librespot_audio_decoders_NativeDecoders_nativeCacheFileReadChunkDirect(
+        JNIEnv* env, jclass, jint fd, jint chunkIndex, jint chunkSize,
+        jobject directDst, jint len, jbyteArray outMd5) {
+    if (directDst == nullptr || len <= 0) return -1;
+    auto* dst = static_cast<uint8_t*>(env->GetDirectBufferAddress(directDst));
+    jlong cap = env->GetDirectBufferCapacity(directDst);
+    if (dst == nullptr || cap < len) return -1;
+
+    int32_t read = librespot::nativeCacheFileReadChunk(fd, chunkIndex, chunkSize, dst, len);
+    if (read > 0 && outMd5 != nullptr) {
+        writeMd5IfRequested(env, outMd5, dst, static_cast<size_t>(read));
+    }
+    return read;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_xyz_gianlu_librespot_audio_decoders_NativeDecoders_nativeCacheFileWriteChunkDirect(
+        JNIEnv* env, jclass, jint fd, jint chunkIndex, jint chunkSize,
+        jobject directSrc, jint len, jbyteArray outMd5) {
+    if (directSrc == nullptr || len <= 0) return JNI_FALSE;
+    auto* src = static_cast<const uint8_t*>(env->GetDirectBufferAddress(directSrc));
+    jlong cap = env->GetDirectBufferCapacity(directSrc);
+    if (src == nullptr || cap < len) return JNI_FALSE;
+
+    if (!librespot::nativeCacheFileWriteChunk(fd, chunkIndex, chunkSize, src, len)) {
+        return JNI_FALSE;
+    }
+    if (outMd5 != nullptr) {
+        writeMd5IfRequested(env, outMd5, src, static_cast<size_t>(len));
+    }
+    return JNI_TRUE;
+}
+
+JNIEXPORT jint JNICALL
+Java_xyz_gianlu_librespot_audio_decoders_NativeDecoders_nativeCacheFileReadChunkBytes(
+        JNIEnv* env, jclass, jint fd, jint chunkIndex, jint chunkSize,
+        jbyteArray dst, jint len, jbyteArray outMd5) {
+    if (dst == nullptr || len <= 0 || env->GetArrayLength(dst) < len) return -1;
+    std::vector<uint8_t> tmp(static_cast<size_t>(len));
+    int32_t read = librespot::nativeCacheFileReadChunk(fd, chunkIndex, chunkSize, tmp.data(), len);
+    if (read <= 0) return read;
+
+    env->SetByteArrayRegion(dst, 0, read, reinterpret_cast<const jbyte*>(tmp.data()));
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        return -1;
+    }
+    if (outMd5 != nullptr) {
+        writeMd5IfRequested(env, outMd5, tmp.data(), static_cast<size_t>(read));
+    }
+    return read;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_xyz_gianlu_librespot_audio_decoders_NativeDecoders_nativeCacheFileWriteChunkBytes(
+        JNIEnv* env, jclass, jint fd, jint chunkIndex, jint chunkSize,
+        jbyteArray src, jint len, jbyteArray outMd5) {
+    if (src == nullptr || len <= 0 || env->GetArrayLength(src) < len) return JNI_FALSE;
+    std::vector<uint8_t> tmp(static_cast<size_t>(len));
+    env->GetByteArrayRegion(src, 0, len, reinterpret_cast<jbyte*>(tmp.data()));
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        return JNI_FALSE;
+    }
+    if (!librespot::nativeCacheFileWriteChunk(fd, chunkIndex, chunkSize, tmp.data(), len)) {
+        return JNI_FALSE;
+    }
+    if (outMd5 != nullptr) {
+        writeMd5IfRequested(env, outMd5, tmp.data(), static_cast<size_t>(len));
+    }
+    return JNI_TRUE;
+}
+
+// --- NativeChunkStore JNI entrypoints ---
+
+JNIEXPORT jlong JNICALL
+Java_xyz_gianlu_librespot_audio_decoders_NativeDecoders_nativeChunkStoreCreate(
+        JNIEnv*, jclass, jint totalSize, jint chunkSize, jint maxResidentSlabs) {
+    auto* store = librespot::NativeChunkStore::create(totalSize, chunkSize, maxResidentSlabs);
+    return static_cast<jlong>(reinterpret_cast<uintptr_t>(store));
+}
+
+JNIEXPORT void JNICALL
+Java_xyz_gianlu_librespot_audio_decoders_NativeDecoders_nativeChunkStoreShutdown(
+        JNIEnv*, jclass, jlong handle) {
+    auto* store = fromChunkStoreHandle(handle);
+    if (store != nullptr) store->shutdown();
+}
+
+JNIEXPORT void JNICALL
+Java_xyz_gianlu_librespot_audio_decoders_NativeDecoders_nativeChunkStoreRelease(
+        JNIEnv*, jclass, jlong handle) {
+    auto* store = fromChunkStoreHandle(handle);
+    if (store != nullptr) store->release();
+}
+
+JNIEXPORT jint JNICALL
+Java_xyz_gianlu_librespot_audio_decoders_NativeDecoders_nativeChunkStoreAcquireSlab(
+        JNIEnv*, jclass, jlong handle) {
+    auto* store = fromChunkStoreHandle(handle);
+    return store != nullptr ? store->acquireSlab() : -1;
+}
+
+JNIEXPORT void JNICALL
+Java_xyz_gianlu_librespot_audio_decoders_NativeDecoders_nativeChunkStoreReleaseSlab(
+        JNIEnv*, jclass, jlong handle, jint slabId) {
+    auto* store = fromChunkStoreHandle(handle);
+    if (store != nullptr) store->releaseSlab(slabId);
+}
+
+JNIEXPORT jobject JNICALL
+Java_xyz_gianlu_librespot_audio_decoders_NativeDecoders_nativeChunkStoreGetSlabBuffer(
+        JNIEnv* env, jclass, jlong handle, jint slabId) {
+    auto* store = fromChunkStoreHandle(handle);
+    if (store == nullptr) return nullptr;
+    int32_t cap = 0;
+    uint8_t* ptr = store->slabData(slabId, &cap);
+    if (ptr == nullptr || cap <= 0) return nullptr;
+    return env->NewDirectByteBuffer(ptr, static_cast<jlong>(cap));
+}
+
+JNIEXPORT jint JNICALL
+Java_xyz_gianlu_librespot_audio_decoders_NativeDecoders_nativeChunkStorePublishSlab(
+        JNIEnv*, jclass, jlong handle, jint chunkIndex, jint slabId, jint dataLen, jboolean cachedOnDisk) {
+    auto* store = fromChunkStoreHandle(handle);
+    if (store == nullptr) return -1;
+    return store->publishSlab(chunkIndex, slabId, dataLen, cachedOnDisk == JNI_TRUE);
+}
+
+JNIEXPORT void JNICALL
+Java_xyz_gianlu_librespot_audio_decoders_NativeDecoders_nativeChunkStoreMarkCachedOnDisk(
+        JNIEnv*, jclass, jlong handle, jint chunkIndex) {
+    auto* store = fromChunkStoreHandle(handle);
+    if (store != nullptr) store->markCachedOnDisk(chunkIndex);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_xyz_gianlu_librespot_audio_decoders_NativeDecoders_nativeChunkStoreIsAvailable(
+        JNIEnv*, jclass, jlong handle, jint chunkIndex) {
+    auto* store = fromChunkStoreHandle(handle);
+    return (store != nullptr && store->isAvailable(chunkIndex)) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_xyz_gianlu_librespot_audio_decoders_NativeDecoders_nativeChunkStoreTryMarkRequested(
+        JNIEnv*, jclass, jlong handle, jint chunkIndex) {
+    auto* store = fromChunkStoreHandle(handle);
+    return (store != nullptr && store->tryMarkRequested(chunkIndex)) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL
+Java_xyz_gianlu_librespot_audio_decoders_NativeDecoders_nativeChunkStoreClearOnError(
+        JNIEnv*, jclass, jlong handle, jint chunkIndex) {
+    auto* store = fromChunkStoreHandle(handle);
+    if (store != nullptr) store->clearChunkOnError(chunkIndex);
+}
+
+JNIEXPORT void JNICALL
+Java_xyz_gianlu_librespot_audio_decoders_NativeDecoders_nativeChunkStoreSetWaitForChunk(
+        JNIEnv*, jclass, jlong handle, jint chunkIndex) {
+    auto* store = fromChunkStoreHandle(handle);
+    if (store != nullptr) store->setWaitForChunk(chunkIndex);
+}
+
+JNIEXPORT jint JNICALL
+Java_xyz_gianlu_librespot_audio_decoders_NativeDecoders_nativeChunkStoreReadBytes(
+        JNIEnv* env, jclass, jlong handle, jint chunkIndex, jint chunkOffset,
+        jbyteArray dst, jint dstOff, jint len) {
+    auto* store = fromChunkStoreHandle(handle);
+    if (store == nullptr || dst == nullptr || len <= 0) return -1;
+
+    constexpr int32_t kStackBuf = 16 * 1024;
+    uint8_t tmp[kStackBuf];
+    int32_t total = 0;
+    int32_t curOff = chunkOffset;
+    while (total < len) {
+        int32_t want = std::min<int32_t>(len - total, kStackBuf);
+        int32_t got = store->readResident(chunkIndex, curOff, tmp, want, nullptr);
+        if (got <= 0) {
+            return total > 0 ? total : got;
+        }
+        env->SetByteArrayRegion(dst, dstOff + total, got, reinterpret_cast<const jbyte*>(tmp));
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            return -1;
+        }
+        total += got;
+        curOff += got;
+        if (got < want) break;  // Reached end of this chunk
+    }
+    return total;
+}
+
+JNIEXPORT jint JNICALL
+Java_xyz_gianlu_librespot_audio_decoders_NativeDecoders_nativeChunkStoreResidentCount(
+        JNIEnv*, jclass, jlong handle) {
+    auto* store = fromChunkStoreHandle(handle);
+    return store != nullptr ? store->residentCount() : 0;
 }
 
 }  // extern "C"

@@ -24,6 +24,10 @@ public:
 
     virtual ~NativeDecoder() = default;
 
+    void attachChunkStore(NativeChunkStore* store) {
+        reader_.attachChunkStore(store);
+    }
+
     virtual bool open(JNIEnv* env, jobject javaDecoder) = 0;
 
     // Decode up to maxFrames stereo/mono S16LE frames into outPcm.

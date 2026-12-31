@@ -1,5 +1,6 @@
 #include "stream_reader.h"
 
+#include <algorithm>
 #include <string.h>
 
 namespace librespot {
@@ -7,6 +8,8 @@ namespace librespot {
 namespace {
 jmethodID gJniReadMethod = nullptr;
 jmethodID gJniSeekMethod = nullptr;
+jmethodID gJniEnsureChunkMethod = nullptr;
+jmethodID gJniPrefetchMethod = nullptr;
 }  // namespace
 
 bool StreamReader::cacheMethodIds(JNIEnv* env) {
@@ -16,28 +19,49 @@ bool StreamReader::cacheMethodIds(JNIEnv* env) {
     }
     gJniReadMethod = env->GetMethodID(cls, "jniRead", "([BI)I");
     gJniSeekMethod = env->GetMethodID(cls, "jniSeek", "(I)Z");
+    gJniEnsureChunkMethod = env->GetMethodID(cls, "jniEnsureChunk", "(I)Z");
+    gJniPrefetchMethod = env->GetMethodID(cls, "jniTriggerPrefetch", "(I)V");
     env->DeleteLocalRef(cls);
-    return gJniReadMethod != nullptr && gJniSeekMethod != nullptr;
+    return gJniReadMethod != nullptr &&
+           gJniSeekMethod != nullptr &&
+           gJniEnsureChunkMethod != nullptr &&
+           gJniPrefetchMethod != nullptr;
 }
 
-StreamReader::StreamReader(JNIEnv* env, int32_t baseOffset, int32_t totalStreamSize)
+StreamReader::StreamReader(JNIEnv*, int32_t baseOffset, int32_t totalStreamSize)
         : initialBaseOffset_(baseOffset),
           totalStreamSize_(totalStreamSize),
           baseOffset_(baseOffset),
-          logicalSize_(totalStreamSize > baseOffset ? (totalStreamSize - baseOffset) : 0) {
-    jbyteArray local = env->NewByteArray(static_cast<jsize>(kBufferSize));
-    if (local != nullptr) {
-        javaReadBuf_ = static_cast<jbyteArray>(env->NewGlobalRef(local));
-        env->DeleteLocalRef(local);
+          logicalSize_(totalStreamSize > baseOffset ? (totalStreamSize - baseOffset) : 0) {}
+
+StreamReader::~StreamReader() {
+    if (chunkStore_ != nullptr) {
+        chunkStore_->release();
+        chunkStore_ = nullptr;
     }
 }
 
-StreamReader::~StreamReader() = default;
+void StreamReader::attachChunkStore(NativeChunkStore* store) {
+    if (chunkStore_ == store) return;
+    if (chunkStore_ != nullptr) {
+        chunkStore_->release();
+        chunkStore_ = nullptr;
+    }
+    if (store != nullptr) {
+        store->addRef();
+        chunkStore_ = store;
+        lastPrefetchChunk_ = -1;
+    }
+}
 
 void StreamReader::releaseJavaRefs(JNIEnv* env) {
     if (javaReadBuf_ != nullptr && env != nullptr) {
         env->DeleteGlobalRef(javaReadBuf_);
         javaReadBuf_ = nullptr;
+    }
+    if (chunkStore_ != nullptr) {
+        chunkStore_->release();
+        chunkStore_ = nullptr;
     }
 }
 
@@ -52,6 +76,7 @@ void StreamReader::resetOrigin(int32_t newBaseOffset) {
     bufPos_ = 0;
     bufLen_ = 0;
     ioError_ = false;
+    lastPrefetchChunk_ = -1;
 }
 
 bool StreamReader::flushLazySeek() {
@@ -83,8 +108,22 @@ bool StreamReader::flushLazySeek() {
 }
 
 size_t StreamReader::refillBuffer() {
-    if (ioError_ || env_ == nullptr || javaDecoder_ == nullptr || javaReadBuf_ == nullptr) {
+    if (ioError_ || env_ == nullptr || javaDecoder_ == nullptr) {
         return 0;
+    }
+    if (javaReadBuf_ == nullptr) {
+        jbyteArray local = env_->NewByteArray(static_cast<jsize>(kBufferSize));
+        if (local == nullptr) {
+            if (env_->ExceptionCheck()) env_->ExceptionClear();
+            ioError_ = true;
+            return 0;
+        }
+        javaReadBuf_ = static_cast<jbyteArray>(env_->NewGlobalRef(local));
+        env_->DeleteLocalRef(local);
+        if (javaReadBuf_ == nullptr) {
+            ioError_ = true;
+            return 0;
+        }
     }
     if (logicalPos_ >= logicalSize_) {
         return 0;
@@ -125,8 +164,71 @@ size_t StreamReader::refillBuffer() {
     return bufLen_;
 }
 
+size_t StreamReader::readFromChunkStore(void* dst, size_t bytesToRead) {
+    uint8_t* out = static_cast<uint8_t*>(dst);
+    size_t totalCopied = 0;
+    const int32_t chunkSize = chunkStore_->chunkSize();
+
+    while (totalCopied < bytesToRead && logicalPos_ < logicalSize_) {
+        int64_t absPos = static_cast<int64_t>(baseOffset_) + logicalPos_;
+        int32_t chunkIdx = static_cast<int32_t>(absPos / chunkSize);
+        int32_t chunkOff = static_cast<int32_t>(absPos % chunkSize);
+        int64_t remaining = logicalSize_ - logicalPos_;
+        int32_t want = static_cast<int32_t>(
+                std::min<int64_t>(static_cast<int64_t>(bytesToRead - totalCopied), remaining));
+
+        bool needsPrefetch = false;
+        int32_t copied = chunkStore_->readResident(
+                chunkIdx, chunkOff, out + totalCopied, want, &needsPrefetch);
+        if (copied > 0) {
+            logicalPos_ += copied;
+            totalCopied += static_cast<size_t>(copied);
+            if (needsPrefetch && chunkIdx != lastPrefetchChunk_ &&
+                env_ != nullptr && javaDecoder_ != nullptr) {
+                lastPrefetchChunk_ = chunkIdx;
+                env_->CallVoidMethod(javaDecoder_, gJniPrefetchMethod, static_cast<jint>(chunkIdx));
+                if (env_->ExceptionCheck()) {
+                    env_->ExceptionClear();
+                }
+            }
+            continue;
+        }
+
+        if (copied == 0) {
+            // Chunk not resident in RAM yet -> let Java fetch/wait with full retry & HaltListener semantics.
+            if (env_ == nullptr || javaDecoder_ == nullptr) {
+                ioError_ = true;
+                break;
+            }
+            jboolean ok = env_->CallBooleanMethod(
+                    javaDecoder_, gJniEnsureChunkMethod, static_cast<jint>(chunkIdx));
+            if (env_->ExceptionCheck()) {
+                env_->ExceptionClear();
+                ioError_ = true;
+                break;
+            }
+            if (!ok) {
+                ioError_ = true;
+                break;
+            }
+            // Retry readResident now that the chunk is published in NativeChunkStore.
+            continue;
+        }
+
+        // copied < 0 -> store closed or invalid offset
+        ioError_ = true;
+        break;
+    }
+
+    return totalCopied;
+}
+
 size_t StreamReader::read(void* dst, size_t bytesToRead) {
     if (bytesToRead == 0 || dst == nullptr || ioError_) return 0;
+
+    if (chunkStore_ != nullptr) {
+        return readFromChunkStore(dst, bytesToRead);
+    }
 
     uint8_t* out = static_cast<uint8_t*>(dst);
     size_t totalCopied = 0;
@@ -153,6 +255,12 @@ bool StreamReader::seekAbsolute(int64_t logicalOffset) {
         return false;
     }
     if (logicalOffset == logicalPos_) {
+        return true;
+    }
+
+    if (chunkStore_ != nullptr) {
+        logicalPos_ = logicalOffset;
+        lastPrefetchChunk_ = -1;
         return true;
     }
 

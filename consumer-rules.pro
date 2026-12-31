@@ -12,6 +12,8 @@
 -keepclassmembers class xyz.gianlu.librespot.audio.decoders.NativeDecoderBase {
     int jniRead(byte[], int);
     boolean jniSeek(int);
+    boolean jniEnsureChunk(int);
+    void jniTriggerPrefetch(int);
 }
 
 # JsonMercuryRequest.instantiate(...) instantiates JsonWrapper subclasses via JsonObject constructor

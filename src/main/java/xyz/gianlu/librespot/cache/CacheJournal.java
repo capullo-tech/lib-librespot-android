@@ -18,6 +18,7 @@ package xyz.gianlu.librespot.cache;
 
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
+import xyz.gianlu.librespot.audio.decoders.NativeDecoders;
 import xyz.gianlu.librespot.common.Utils;
 
 import java.io.Closeable;
@@ -26,14 +27,15 @@ import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * A little journal implementation that stores information about the cache. The data is stored in this order:
- * - 40 bytes for the ID
- * - 2048 bytes for chunks
- * - 8 headers each of 1023 length + 1 byte for the ID
+ * Journal storing chunk bitmaps and headers for cached audio streams ("journal.dat").
  * <p>
- * Headers are encoded to strings in order to take advantage of null terminators.
+ * When the native library is available, backs directly onto a POSIX {@code mmap}'d
+ * {@code NativeCacheJournal} with an O(1) in-memory index and zero per-lookup syscalls,
+ * preserving bit-exact compatibility with the legacy {@code journal.dat} binary layout.
+ * Falls back transparently to pure-Java {@link RandomAccessFile} when native libraries are absent.
  *
  * @author Gianlu
  */
@@ -45,15 +47,69 @@ class CacheJournal implements Closeable {
     private static final int MAX_HEADERS = 8;
     static final int JOURNAL_ENTRY_SIZE = MAX_ID_LENGTH + MAX_CHUNKS_SIZE + (1 + MAX_HEADER_LENGTH) * MAX_HEADERS;
     private static final byte[] ZERO_ARRAY = new byte[JOURNAL_ENTRY_SIZE];
+
+    // Native mmap backend state (lock-free active-call refcount for safe concurrent close)
+    private static final int CLOSED_BIT = Integer.MIN_VALUE;
+    private static final int COUNT_MASK = Integer.MAX_VALUE;
+    private final boolean useNative;
+    private final AtomicInteger nativeState = new AtomicInteger(0);
+    private final Object nativeCloseMonitor = new Object();
+    private volatile long nativeHandle = 0;
+
+    // Pure-Java fallback state
     private final RandomAccessFile io;
-    private final Map<String, Entry> entries = Collections.synchronizedMap(new HashMap<>(1024));
+    private final Map<String, Entry> entries;
 
     CacheJournal(@NotNull File parent) throws IOException {
+        this(parent, NativeDecoders.isAvailable());
+    }
+
+    CacheJournal(@NotNull File parent, boolean tryNative) throws IOException {
         File file = new File(parent, "journal.dat");
         if (!file.exists() && !file.createNewFile())
             throw new IOException("Failed creating empty cache journal.");
 
-        io = new RandomAccessFile(file, "rwd");
+        if (tryNative && NativeDecoders.isAvailable()) {
+            long handle = NativeDecoders.nativeJournalOpen(file.getAbsolutePath());
+            if (handle != 0) {
+                this.useNative = true;
+                this.nativeHandle = handle;
+                this.io = null;
+                this.entries = null;
+                return;
+            }
+        }
+
+        this.useNative = false;
+        this.io = new RandomAccessFile(file, "rwd");
+        this.entries = Collections.synchronizedMap(new HashMap<>(1024));
+    }
+
+    boolean isUsingNative() {
+        return useNative && nativeState.get() >= 0 && nativeHandle != 0;
+    }
+
+    private long acquireNativeHandle() throws IOException {
+        while (true) {
+            int state = nativeState.get();
+            if (state < 0) throw new IOException("Cache journal is closed.");
+            if (nativeState.compareAndSet(state, state + 1)) {
+                long h = nativeHandle;
+                if (h == 0) {
+                    releaseNativeHandle();
+                    throw new IOException("Cache journal is closed.");
+                }
+                return h;
+            }
+        }
+    }
+
+    private void releaseNativeHandle() {
+        if (nativeState.decrementAndGet() == CLOSED_BIT) {
+            synchronized (nativeCloseMonitor) {
+                nativeCloseMonitor.notifyAll();
+            }
+        }
     }
 
     private static boolean checkId(@NotNull RandomAccessFile io, int first, @NotNull byte[] id) throws IOException {
@@ -79,7 +135,18 @@ class CacheJournal implements Closeable {
     }
 
     boolean hasChunk(@NotNull String streamId, int index) throws IOException {
-        if (index < 0 || index > MAX_CHUNKS) throw new IllegalArgumentException();
+        if (index < 0 || index >= MAX_CHUNKS) throw new IllegalArgumentException();
+
+        if (useNative) {
+            long handle = acquireNativeHandle();
+            try {
+                int res = NativeDecoders.nativeJournalHasChunk(handle, streamId, index);
+                if (res < 0) throw new JournalException("Couldn't find entry on journal: " + streamId);
+                return res == 1;
+            } finally {
+                releaseNativeHandle();
+            }
+        }
 
         Entry entry = find(streamId);
         if (entry == null) throw new JournalException("Couldn't find entry on journal: " + streamId);
@@ -90,7 +157,19 @@ class CacheJournal implements Closeable {
     }
 
     void setChunk(@NotNull String streamId, int index, boolean val) throws IOException {
-        if (index < 0 || index > MAX_CHUNKS) throw new IllegalArgumentException();
+        if (index < 0 || index >= MAX_CHUNKS) throw new IllegalArgumentException();
+
+        if (useNative) {
+            long handle = acquireNativeHandle();
+            try {
+                if (!NativeDecoders.nativeJournalSetChunk(handle, streamId, index, val)) {
+                    throw new JournalException("Couldn't find entry on journal: " + streamId);
+                }
+                return;
+            } finally {
+                releaseNativeHandle();
+            }
+        }
 
         Entry entry = find(streamId);
         if (entry == null) throw new JournalException("Couldn't find entry on journal: " + streamId);
@@ -102,6 +181,22 @@ class CacheJournal implements Closeable {
 
     @NotNull
     List<JournalHeader> getHeaders(@NotNull String streamId) throws IOException {
+        if (useNative) {
+            long handle = acquireNativeHandle();
+            try {
+                String[] raw = NativeDecoders.nativeJournalGetAllHeadersHex(handle, streamId);
+                if (raw == null) throw new JournalException("Couldn't find entry on journal: " + streamId);
+                List<JournalHeader> list = new ArrayList<>(raw.length / 2);
+                for (int i = 0; i + 1 < raw.length; i += 2) {
+                    int id = Integer.parseInt(raw[i]);
+                    list.add(new JournalHeader(id, raw[i + 1]));
+                }
+                return list;
+            } finally {
+                releaseNativeHandle();
+            }
+        }
+
         Entry entry = find(streamId);
         if (entry == null) throw new JournalException("Couldn't find entry on journal: " + streamId);
 
@@ -112,6 +207,16 @@ class CacheJournal implements Closeable {
 
     @Nullable
     JournalHeader getHeader(@NotNull String streamId, int id) throws IOException {
+        if (useNative) {
+            long handle = acquireNativeHandle();
+            try {
+                String hex = NativeDecoders.nativeJournalGetHeaderHex(handle, streamId, id & 0xFF);
+                return hex == null ? null : new JournalHeader(id & 0xFF, hex);
+            } finally {
+                releaseNativeHandle();
+            }
+        }
+
         Entry entry = find(streamId);
         if (entry == null) throw new JournalException("Couldn't find entry on journal: " + streamId);
 
@@ -126,6 +231,18 @@ class CacheJournal implements Closeable {
         if (strValue.length() > MAX_HEADER_LENGTH) throw new IllegalArgumentException();
         else if (headerId == 0) throw new IllegalArgumentException();
 
+        if (useNative) {
+            long handle = acquireNativeHandle();
+            try {
+                if (!NativeDecoders.nativeJournalSetHeaderHex(handle, streamId, headerId & 0xFF, strValue)) {
+                    throw new JournalException("Couldn't set header on journal: " + streamId);
+                }
+                return;
+            } finally {
+                releaseNativeHandle();
+            }
+        }
+
         Entry entry = find(streamId);
         if (entry == null) throw new JournalException("Couldn't find entry on journal: " + streamId);
 
@@ -135,6 +252,16 @@ class CacheJournal implements Closeable {
     }
 
     void remove(@NotNull String streamId) throws IOException {
+        if (useNative) {
+            long handle = acquireNativeHandle();
+            try {
+                NativeDecoders.nativeJournalRemove(handle, streamId);
+                return;
+            } finally {
+                releaseNativeHandle();
+            }
+        }
+
         Entry entry = find(streamId);
         if (entry == null) return;
 
@@ -147,6 +274,17 @@ class CacheJournal implements Closeable {
 
     @NotNull
     List<String> getEntries() throws IOException {
+        if (useNative) {
+            long handle = acquireNativeHandle();
+            try {
+                String[] raw = NativeDecoders.nativeJournalGetEntries(handle);
+                if (raw == null) return new ArrayList<>();
+                return new ArrayList<>(Arrays.asList(raw));
+            } finally {
+                releaseNativeHandle();
+            }
+        }
+
         List<String> list = new ArrayList<>(1024);
 
         synchronized (io) {
@@ -217,6 +355,20 @@ class CacheJournal implements Closeable {
     }
 
     void createIfNeeded(@NotNull String id) throws IOException {
+        if (id.length() > MAX_ID_LENGTH) throw new IllegalArgumentException();
+
+        if (useNative) {
+            long handle = acquireNativeHandle();
+            try {
+                if (!NativeDecoders.nativeJournalCreateIfNeeded(handle, id)) {
+                    throw new IOException("Failed creating journal entry for " + id);
+                }
+                return;
+            } finally {
+                releaseNativeHandle();
+            }
+        }
+
         if (find(id) != null) return;
 
         synchronized (io) {
@@ -241,6 +393,31 @@ class CacheJournal implements Closeable {
 
     @Override
     public void close() throws IOException {
+        if (useNative) {
+            int prev;
+            do {
+                prev = nativeState.get();
+                if (prev < 0) return;
+            } while (!nativeState.compareAndSet(prev, prev | CLOSED_BIT));
+
+            synchronized (nativeCloseMonitor) {
+                while ((nativeState.get() & COUNT_MASK) != 0) {
+                    try {
+                        nativeCloseMonitor.wait();
+                    } catch (InterruptedException ex) {
+                        Thread.currentThread().interrupt();
+                        break;
+                    }
+                }
+                if ((nativeState.get() & COUNT_MASK) == 0 && nativeHandle != 0) {
+                    long h = nativeHandle;
+                    nativeHandle = 0;
+                    NativeDecoders.nativeJournalClose(h);
+                }
+            }
+            return;
+        }
+
         synchronized (io) {
             io.close();
         }

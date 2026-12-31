@@ -23,6 +23,7 @@ import javax.crypto.NoSuchPaddingException;
 import javax.crypto.spec.IvParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.security.GeneralSecurityException;
 import java.security.NoSuchAlgorithmException;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -37,6 +38,9 @@ import static xyz.gianlu.librespot.audio.storage.ChannelManager.CHUNK_SIZE;
  * allocations) and decrypts the entire chunk in one {@link Cipher#doFinal} call using a reusable
  * thread-local {@link Cipher} instance (zero cross-thread lock contention and automatic hardware
  * AES acceleration via Conscrypt/BoringSSL across ARM64, ARMv7, x86, and x86_64).
+ * <p>
+ * Supports direct off-heap {@link ByteBuffer} decryption ({@link #decryptChunkDirect}) for
+ * zero-heap-allocation native chunk slabs.
  *
  * @author Gianlu
  */
@@ -122,6 +126,69 @@ public final class AesAudioDecrypt implements AudioDecrypt {
         }
     }
 
+    @Override
+    public void decryptChunkDirect(int chunkIndex, @NotNull ByteBuffer src, @NotNull ByteBuffer dst, int len) throws IOException {
+        if (len <= 0) return;
+        if (src.capacity() < len || dst.capacity() < len) {
+            throw new IllegalArgumentException("Direct buffer capacity smaller than len: " + len);
+        }
+
+        CipherState state = THREAD_CIPHER.get();
+        computeChunkIv(chunkIndex, state.iv);
+
+        ByteBuffer inView = src.duplicate();
+        inView.position(0);
+        inView.limit(len);
+
+        ByteBuffer outView = dst.duplicate();
+        outView.position(0);
+        outView.limit(len);
+
+        try {
+            long start = System.nanoTime();
+            state.cipher.init(Cipher.DECRYPT_MODE, secretKeySpec, new IvParameterSpec(state.iv));
+            int processed;
+            if (src == dst && state.directOverlapUnsupported) {
+                processed = decryptInPlaceViaScratch(state, inView, outView, len);
+            } else {
+                try {
+                    processed = state.cipher.doFinal(inView, outView);
+                } catch (IllegalArgumentException overlapEx) {
+                    if (src != dst) throw overlapEx;
+                    // Fallback for JCA providers that disallow overlapping direct input/output buffers.
+                    state.directOverlapUnsupported = true;
+                    state.cipher.init(Cipher.DECRYPT_MODE, secretKeySpec, new IvParameterSpec(state.iv));
+                    inView.position(0);
+                    inView.limit(len);
+                    outView.position(0);
+                    outView.limit(len);
+                    processed = decryptInPlaceViaScratch(state, inView, outView, len);
+                }
+            }
+            if (processed != len) {
+                throw new IOException(String.format("Couldn't process all direct data, actual: %d, expected: %d", processed, len));
+            }
+            decryptTotalTime.addAndGet(System.nanoTime() - start);
+            decryptCount.incrementAndGet();
+        } catch (GeneralSecurityException ex) {
+            throw new IOException(ex);
+        }
+    }
+
+    private static int decryptInPlaceViaScratch(
+            CipherState state, ByteBuffer inView, ByteBuffer outView, int len) throws GeneralSecurityException {
+        ByteBuffer scratch = state.ensureDirectScratch(len);
+        scratch.position(0);
+        scratch.limit(len);
+        int processed = state.cipher.doFinal(inView, scratch);
+        scratch.position(0);
+        scratch.limit(processed);
+        outView.position(0);
+        outView.limit(processed);
+        outView.put(scratch);
+        return processed;
+    }
+
     /**
      * Average decrypt time for {@link xyz.gianlu.librespot.audio.storage.ChannelManager#CHUNK_SIZE} bytes of data.
      *
@@ -136,6 +203,8 @@ public final class AesAudioDecrypt implements AudioDecrypt {
     private static final class CipherState {
         final Cipher cipher;
         final byte[] iv = new byte[16];
+        boolean directOverlapUnsupported = false;
+        ByteBuffer directScratch = null;
 
         CipherState() {
             try {
@@ -143,6 +212,13 @@ public final class AesAudioDecrypt implements AudioDecrypt {
             } catch (NoSuchAlgorithmException | NoSuchPaddingException ex) {
                 throw new IllegalStateException(ex); // This should never happen
             }
+        }
+
+        ByteBuffer ensureDirectScratch(int minCap) {
+            if (directScratch == null || directScratch.capacity() < minCap) {
+                directScratch = ByteBuffer.allocateDirect(Math.max(CHUNK_SIZE, minCap));
+            }
+            return directScratch;
         }
     }
 }

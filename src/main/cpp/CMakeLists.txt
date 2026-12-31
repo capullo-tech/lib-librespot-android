@@ -81,7 +81,7 @@ target_compile_options(dr_codecs PRIVATE
     -w
 )
 
-# --- JNI bridge + native decoders + native mixing line ---
+# --- JNI bridge + native decoders + native mixing line + native cache/chunk store ---
 add_library(librespot_decoders SHARED
     jni_bridge.cpp
     stream_reader.cpp
@@ -89,6 +89,8 @@ add_library(librespot_decoders SHARED
     mp3_decoder.cpp
     flac_decoder.cpp
     mixing_line.cpp
+    native_cache.cpp
+    native_chunk_store.cpp
 )
 target_include_directories(librespot_decoders PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}"

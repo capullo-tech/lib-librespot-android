@@ -6,7 +6,8 @@ import org.slf4j.LoggerFactory;
 import java.nio.ByteBuffer;
 
 /**
- * JNI bridge for native C/C++ audio decoders (Vorbis, MP3, FLAC) and native MixingLine.
+ * JNI bridge for native C/C++ audio decoders (Vorbis, MP3, FLAC), native MixingLine,
+ * native mmap CacheJournal + POSIX file I/O, and native off-heap ChunkStore.
  */
 public final class NativeDecoders {
     static final int CODEC_VORBIS = 0;
@@ -45,6 +46,7 @@ public final class NativeDecoders {
     static native long nativeOpen(
             int codecType,
             NativeDecoderBase decoder,
+            long chunkStoreHandle,
             int baseOffset,
             int totalStreamSize,
             float normalizationFactor,
@@ -102,4 +104,84 @@ public final class NativeDecoders {
     public static native void nativeMixerShutdown(long mixerHandle);
 
     public static native void nativeMixerDestroy(long mixerHandle);
+
+    // --- Native mmap CacheJournal JNI ---
+
+    public static native long nativeJournalOpen(String journalPath);
+
+    public static native void nativeJournalClose(long handle);
+
+    public static native boolean nativeJournalCreateIfNeeded(long handle, String streamId);
+
+    public static native int nativeJournalHasChunk(long handle, String streamId, int chunkIndex);
+
+    public static native boolean nativeJournalSetChunk(long handle, String streamId, int chunkIndex, boolean val);
+
+    public static native String nativeJournalGetHeaderHex(long handle, String streamId, int headerId);
+
+    public static native boolean nativeJournalSetHeaderHex(long handle, String streamId, int headerId, String hexValue);
+
+    public static native String[] nativeJournalGetAllHeadersHex(long handle, String streamId);
+
+    public static native String[] nativeJournalGetEntries(long handle);
+
+    public static native boolean nativeJournalRemove(long handle, String streamId);
+
+    // --- Native POSIX Cache File I/O + MD5 JNI ---
+
+    public static native int nativeCacheFileOpen(String path);
+
+    public static native void nativeCacheFileClose(int fd);
+
+    public static native long nativeCacheFileLength(int fd);
+
+    public static native int nativeCacheFileReadChunkDirect(
+            int fd, int chunkIndex, int chunkSize, ByteBuffer directDst, int len, byte[] outMd5
+    );
+
+    public static native boolean nativeCacheFileWriteChunkDirect(
+            int fd, int chunkIndex, int chunkSize, ByteBuffer directSrc, int len, byte[] outMd5
+    );
+
+    public static native int nativeCacheFileReadChunkBytes(
+            int fd, int chunkIndex, int chunkSize, byte[] dst, int len, byte[] outMd5
+    );
+
+    public static native boolean nativeCacheFileWriteChunkBytes(
+            int fd, int chunkIndex, int chunkSize, byte[] src, int len, byte[] outMd5
+    );
+
+    // --- Native Off-Heap ChunkStore JNI ---
+
+    public static native long nativeChunkStoreCreate(int totalSize, int chunkSize, int maxResidentSlabs);
+
+    public static native void nativeChunkStoreShutdown(long handle);
+
+    public static native void nativeChunkStoreRelease(long handle);
+
+    public static native int nativeChunkStoreAcquireSlab(long handle);
+
+    public static native void nativeChunkStoreReleaseSlab(long handle, int slabId);
+
+    public static native ByteBuffer nativeChunkStoreGetSlabBuffer(long handle, int slabId);
+
+    public static native int nativeChunkStorePublishSlab(
+            long handle, int chunkIndex, int slabId, int dataLen, boolean cachedOnDisk
+    );
+
+    public static native void nativeChunkStoreMarkCachedOnDisk(long handle, int chunkIndex);
+
+    public static native boolean nativeChunkStoreIsAvailable(long handle, int chunkIndex);
+
+    public static native boolean nativeChunkStoreTryMarkRequested(long handle, int chunkIndex);
+
+    public static native void nativeChunkStoreClearOnError(long handle, int chunkIndex);
+
+    public static native void nativeChunkStoreSetWaitForChunk(long handle, int chunkIndex);
+
+    public static native int nativeChunkStoreReadBytes(
+            long handle, int chunkIndex, int chunkOffset, byte[] dst, int dstOff, int len
+    );
+
+    public static native int nativeChunkStoreResidentCount(long handle);
 }
