@@ -22,6 +22,7 @@ import org.jetbrains.annotations.Nullable;
 import xyz.gianlu.librespot.audio.HaltListener;
 import xyz.gianlu.librespot.audio.NormalizationData;
 import xyz.gianlu.librespot.audio.PlayableContentFeeder;
+import xyz.gianlu.librespot.audio.format.SuperAudioFormat;
 import xyz.gianlu.librespot.core.Session;
 import xyz.gianlu.librespot.crypto.Packet;
 
@@ -47,10 +48,19 @@ public final class StorageFeedHelper {
         session.send(Packet.Type.Unknown_0x4f, new byte[0]);
 
         InputStream in = stream.stream();
-        NormalizationData normalizationData = NormalizationData.read(in);
-        if (in.skip(0xa7) != 0xa7) throw new IOException("Couldn't skip 0xa7 bytes!");
+        NormalizationData normalizationData = readSpotifyHeaderIfPresent(file, in);
 
         return new PlayableContentFeeder.LoadedStream(track, stream, normalizationData, new PlayableContentFeeder.Metrics(file.getFileId(), preload, preload ? -1 : audioKeyTime));
+    }
+
+    private static @Nullable NormalizationData readSpotifyHeaderIfPresent(@NotNull Metadata.AudioFile file, @NotNull InputStream in) throws IOException {
+        SuperAudioFormat fmt = SuperAudioFormat.get(file.getFormat());
+        if (fmt == SuperAudioFormat.AAC || fmt == SuperAudioFormat.EXTENDED_AAC) {
+            return null;
+        }
+        NormalizationData normalizationData = NormalizationData.read(in);
+        if (in.skip(0xa7) != 0xa7) throw new IOException("Couldn't skip 0xa7 bytes!");
+        return normalizationData;
     }
 
     public static @NotNull PlayableContentFeeder.LoadedStream loadEpisode(@NotNull Session session, Metadata.@NotNull Episode episode, Metadata.@NotNull AudioFile file, boolean preload, @Nullable HaltListener haltListener) throws IOException {
@@ -62,8 +72,7 @@ public final class StorageFeedHelper {
         stream.open();
 
         InputStream in = stream.stream();
-        NormalizationData normalizationData = NormalizationData.read(in);
-        if (in.skip(0xa7) != 0xa7) throw new IOException("Couldn't skip 0xa7 bytes!");
+        NormalizationData normalizationData = readSpotifyHeaderIfPresent(file, in);
 
         return new PlayableContentFeeder.LoadedStream(episode, stream, normalizationData, new PlayableContentFeeder.Metrics(file.getFileId(), preload, preload ? -1 : audioKeyTime));
     }

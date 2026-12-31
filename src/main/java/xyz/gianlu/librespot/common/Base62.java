@@ -17,23 +17,30 @@
 package xyz.gianlu.librespot.common;
 
 
-import java.io.ByteArrayOutputStream;
 import java.util.Arrays;
 
 /**
- * A Base62 encoder/decoder.
+ * A Base62 encoder/decoder with allocation-free 128-bit/160-bit fast paths for
+ * Spotify GIDs (16 bytes <-> 22 Base62 chars) and an in-place fallback for arbitrary lengths.
  *
  * @author Sebastian Ruhleder, sebastian@seruco.io
  */
 public final class Base62 {
     private static final int STANDARD_BASE = 256;
     private static final int TARGET_BASE = 62;
+    private static final long BASE62_POW5 = 916_132_832L; // 62^5 < 2^30 (overflow-free with 32-bit limbs in signed long)
+    private static final double LOG_256_OVER_62 = Math.log(STANDARD_BASE) / Math.log(TARGET_BASE);
+    private static final double LOG_62_OVER_256 = Math.log(TARGET_BASE) / Math.log(STANDARD_BASE);
+
+    private static final Base62 GMP_INSTANCE = new Base62(CharacterSets.GMP);
+    private static final Base62 INVERTED_INSTANCE = new Base62(CharacterSets.INVERTED);
+
     private final byte[] alphabet;
-    private byte[] lookup;
+    private final byte[] lookup;
 
     private Base62(byte[] alphabet) {
         this.alphabet = alphabet;
-        createLookupTable();
+        this.lookup = createLookupTable(alphabet);
     }
 
     /**
@@ -42,7 +49,7 @@ public final class Base62 {
      * @return a {@link Base62} instance.
      */
     public static Base62 createInstance() {
-        return createInstanceWithGmpCharacterSet();
+        return GMP_INSTANCE;
     }
 
     /**
@@ -51,7 +58,7 @@ public final class Base62 {
      * @return a {@link Base62} instance.
      */
     public static Base62 createInstanceWithGmpCharacterSet() {
-        return new Base62(CharacterSets.GMP);
+        return GMP_INSTANCE;
     }
 
     /**
@@ -60,7 +67,7 @@ public final class Base62 {
      * @return a {@link Base62} instance.
      */
     public static Base62 createInstanceWithInvertedCharacterSet() {
-        return new Base62(CharacterSets.INVERTED);
+        return INVERTED_INSTANCE;
     }
 
     /**
@@ -71,8 +78,16 @@ public final class Base62 {
      * @return a sequence of Base62-encoded bytes.
      */
     public byte[] encode(byte[] message, int length) {
-        byte[] indices = convert(message, STANDARD_BASE, TARGET_BASE, length);
-        return translate(indices, alphabet);
+        int estimatedLength = (length == -1)
+                ? (int) Math.ceil(LOG_256_OVER_62 * message.length)
+                : length;
+        if (estimatedLength <= 0) {
+            return new byte[0];
+        }
+        if (message.length <= 16) {
+            return encodeFast128(message, estimatedLength);
+        }
+        return encodeGeneral(message, estimatedLength);
     }
 
     /**
@@ -93,8 +108,16 @@ public final class Base62 {
      * @return a byte sequence.
      */
     public byte[] decode(byte[] encoded, int length) {
-        byte[] prepared = translate(encoded, lookup);
-        return convert(prepared, TARGET_BASE, STANDARD_BASE, length);
+        int estimatedLength = (length == -1)
+                ? (int) Math.ceil(LOG_62_OVER_256 * encoded.length)
+                : length;
+        if (estimatedLength <= 0) {
+            return new byte[0];
+        }
+        if (encoded.length <= 26) {
+            return decodeFast160(encoded, estimatedLength);
+        }
+        return decodeGeneral(encoded, estimatedLength);
     }
 
     /**
@@ -108,80 +131,205 @@ public final class Base62 {
     }
 
     /**
-     * Uses the elements of a byte array as indices to a dictionary and returns the corresponding values
-     * in form of a byte array.
+     * Fast path for inputs up to 16 bytes (128 bits, e.g., Spotify GIDs).
+     * Extracts 5 Base62 digits per iteration using 4 unsigned 32-bit limbs in signed 64-bit longs.
+     * Zero intermediate allocations (only the returned output array).
      */
-    private byte[] translate(byte[] indices, byte[] dictionary) {
-        byte[] translation = new byte[indices.length];
-        for (int i = 0; i < indices.length; i++)
-            translation[i] = dictionary[indices[i]];
-
-        return translation;
-    }
-
-    /**
-     * Converts a byte array from a source base to a target base using the alphabet.
-     */
-    private byte[] convert(byte[] message, int sourceBase, int targetBase, int length) {
-        // This algorithm is inspired by: http://codegolf.stackexchange.com/a/21672
-
-        int estimatedLength = length == -1 ? estimateOutputLength(message.length, sourceBase, targetBase) : length;
-        ByteArrayOutputStream out = new ByteArrayOutputStream(estimatedLength);
-        byte[] source = message;
-        while (source.length > 0) {
-            ByteArrayOutputStream quotient = new ByteArrayOutputStream(source.length);
-            int remainder = 0;
-            for (byte b : source) {
-                int accumulator = (b & 0xFF) + remainder * sourceBase;
-                int digit = (accumulator - (accumulator % targetBase)) / targetBase;
-                remainder = accumulator % targetBase;
-                if (quotient.size() > 0 || digit > 0)
-                    quotient.write(digit);
-            }
-
-            out.write(remainder);
-            source = quotient.toByteArray();
-        }
-
-        if (out.size() < estimatedLength) {
-            int size = out.size();
-            for (int i = 0; i < estimatedLength - size; i++)
-                out.write(0);
-
-            return reverse(out.toByteArray());
-        } else if (out.size() > estimatedLength) {
-            return reverse(Arrays.copyOfRange(out.toByteArray(), 0, estimatedLength));
+    private byte[] encodeFast128(byte[] message, int estimatedLength) {
+        long w0, w1, w2, w3;
+        final int len = message.length;
+        if (len == 16) {
+            w0 = ((message[0] & 0xFFL) << 24) | ((message[1] & 0xFFL) << 16) | ((message[2] & 0xFFL) << 8) | (message[3] & 0xFFL);
+            w1 = ((message[4] & 0xFFL) << 24) | ((message[5] & 0xFFL) << 16) | ((message[6] & 0xFFL) << 8) | (message[7] & 0xFFL);
+            w2 = ((message[8] & 0xFFL) << 24) | ((message[9] & 0xFFL) << 16) | ((message[10] & 0xFFL) << 8) | (message[11] & 0xFFL);
+            w3 = ((message[12] & 0xFFL) << 24) | ((message[13] & 0xFFL) << 16) | ((message[14] & 0xFFL) << 8) | (message[15] & 0xFFL);
         } else {
-            return reverse(out.toByteArray());
+            long hi = 0L;
+            long lo = 0L;
+            for (int i = 0; i < len; i++) {
+                int shift = (len - 1 - i) * 8;
+                if (shift >= 64) {
+                    hi |= (message[i] & 0xFFL) << (shift - 64);
+                } else {
+                    lo |= (message[i] & 0xFFL) << shift;
+                }
+            }
+            w0 = hi >>> 32;
+            w1 = hi & 0xFFFFFFFFL;
+            w2 = lo >>> 32;
+            w3 = lo & 0xFFFFFFFFL;
         }
+
+        final byte[] out = new byte[estimatedLength];
+        final byte[] alpha = this.alphabet;
+        int pos = estimatedLength - 1;
+
+        while ((w0 | w1 | w2 | w3) != 0L && pos >= 0) {
+            long rem = 0L;
+            if (w0 != 0L) {
+                long v = w0;
+                w0 = v / BASE62_POW5;
+                rem = v - w0 * BASE62_POW5;
+            }
+            if (rem != 0L || w1 != 0L) {
+                long v = (rem << 32) | w1;
+                w1 = v / BASE62_POW5;
+                rem = v - w1 * BASE62_POW5;
+            }
+            if (rem != 0L || w2 != 0L) {
+                long v = (rem << 32) | w2;
+                w2 = v / BASE62_POW5;
+                rem = v - w2 * BASE62_POW5;
+            }
+            long v3 = (rem << 32) | w3;
+            w3 = v3 / BASE62_POW5;
+            int chunk = (int) (v3 - w3 * BASE62_POW5);
+
+            if ((w0 | w1 | w2 | w3) != 0L) {
+                for (int d = 0; d < 5 && pos >= 0; d++) {
+                    int q = chunk / TARGET_BASE;
+                    out[pos--] = alpha[chunk - q * TARGET_BASE];
+                    chunk = q;
+                }
+            } else {
+                while (chunk != 0 && pos >= 0) {
+                    int q = chunk / TARGET_BASE;
+                    out[pos--] = alpha[chunk - q * TARGET_BASE];
+                    chunk = q;
+                }
+            }
+        }
+
+        final byte zeroChar = alpha[0];
+        while (pos >= 0) {
+            out[pos--] = zeroChar;
+        }
+        return out;
     }
 
     /**
-     * Estimates the length of the output in bytes.
+     * Fast path for Base62 strings up to 26 characters (62^26 < 2^155 < 2^160).
+     * Processes 5 Base62 digits per iteration into 5 unsigned 32-bit limbs.
+     * Zero intermediate allocations (only the returned output array).
      */
-    private int estimateOutputLength(int inputLength, int sourceBase, int targetBase) {
-        return (int) Math.ceil((Math.log(sourceBase) / Math.log(targetBase)) * inputLength);
+    private byte[] decodeFast160(byte[] encoded, int estimatedLength) {
+        long w0 = 0L, w1 = 0L, w2 = 0L, w3 = 0L, w4 = 0L;
+        final byte[] lut = this.lookup;
+        final int len = encoded.length;
+        int i = 0;
+
+        while (i < len) {
+            int chunk = 0;
+            int mult = 1;
+            int end = Math.min(i + 5, len);
+            while (i < end) {
+                chunk = chunk * TARGET_BASE + (lut[encoded[i++] & 0xFF] & 0xFF);
+                mult *= TARGET_BASE;
+            }
+            long m = mult;
+            long p0 = w0 * m + chunk;
+            w0 = p0 & 0xFFFFFFFFL;
+            long carry = p0 >>> 32;
+
+            long p1 = w1 * m + carry;
+            w1 = p1 & 0xFFFFFFFFL;
+            carry = p1 >>> 32;
+
+            long p2 = w2 * m + carry;
+            w2 = p2 & 0xFFFFFFFFL;
+            carry = p2 >>> 32;
+
+            long p3 = w3 * m + carry;
+            w3 = p3 & 0xFFFFFFFFL;
+            carry = p3 >>> 32;
+
+            w4 = (w4 * m + carry) & 0xFFFFFFFFL;
+        }
+
+        final byte[] out = new byte[estimatedLength];
+        int pos = estimatedLength - 1;
+        for (int k = 0; k < 4 && pos >= 0; k++) out[pos--] = (byte) (w0 >>> (k * 8));
+        for (int k = 0; k < 4 && pos >= 0; k++) out[pos--] = (byte) (w1 >>> (k * 8));
+        for (int k = 0; k < 4 && pos >= 0; k++) out[pos--] = (byte) (w2 >>> (k * 8));
+        for (int k = 0; k < 4 && pos >= 0; k++) out[pos--] = (byte) (w3 >>> (k * 8));
+        for (int k = 0; k < 4 && pos >= 0; k++) out[pos--] = (byte) (w4 >>> (k * 8));
+        return out;
     }
 
     /**
-     * Reverses a byte array.
+     * In-place arbitrary-length Base256 -> Base62 encoder (single working array, zero ByteArrayOutputStream).
      */
-    private byte[] reverse(byte[] arr) {
-        int length = arr.length;
-        byte[] reversed = new byte[length];
-        for (int i = 0; i < length; i++)
-            reversed[length - i - 1] = arr[i];
+    private byte[] encodeGeneral(byte[] message, int estimatedLength) {
+        byte[] work = Arrays.copyOf(message, message.length);
+        byte[] out = new byte[estimatedLength];
+        final byte[] alpha = this.alphabet;
+        int start = 0;
+        int workLen = work.length;
+        int pos = estimatedLength - 1;
 
-        return reversed;
+        while (start < workLen && pos >= 0) {
+            int remainder = 0;
+            int writeIdx = start;
+            for (int i = start; i < workLen; i++) {
+                int acc = (work[i] & 0xFF) + (remainder << 8);
+                int digit = acc / TARGET_BASE;
+                remainder = acc - digit * TARGET_BASE;
+                if (writeIdx > start || digit > 0) {
+                    work[writeIdx++] = (byte) digit;
+                }
+            }
+            out[pos--] = alpha[remainder];
+            workLen = writeIdx;
+        }
+
+        final byte zeroChar = alpha[0];
+        while (pos >= 0) {
+            out[pos--] = zeroChar;
+        }
+        return out;
+    }
+
+    /**
+     * In-place arbitrary-length Base62 -> Base256 decoder (single working array, zero ByteArrayOutputStream).
+     */
+    private byte[] decodeGeneral(byte[] encoded, int estimatedLength) {
+        final byte[] lut = this.lookup;
+        int workLen = encoded.length;
+        byte[] work = new byte[workLen];
+        for (int i = 0; i < workLen; i++) {
+            work[i] = lut[encoded[i] & 0xFF];
+        }
+
+        byte[] out = new byte[estimatedLength];
+        int start = 0;
+        int pos = estimatedLength - 1;
+
+        while (start < workLen && pos >= 0) {
+            int remainder = 0;
+            int writeIdx = start;
+            for (int i = start; i < workLen; i++) {
+                int acc = (work[i] & 0xFF) + remainder * TARGET_BASE;
+                int digit = acc >>> 8;
+                remainder = acc & 0xFF;
+                if (writeIdx > start || digit > 0) {
+                    work[writeIdx++] = (byte) digit;
+                }
+            }
+            out[pos--] = (byte) remainder;
+            workLen = writeIdx;
+        }
+        return out;
     }
 
     /**
      * Creates the lookup table from character to index of character in character set.
      */
-    private void createLookupTable() {
-        lookup = new byte[256];
-        for (int i = 0; i < alphabet.length; i++)
-            lookup[alphabet[i]] = (byte) (i & 0xFF);
+    private static byte[] createLookupTable(byte[] alphabet) {
+        byte[] table = new byte[256];
+        for (int i = 0; i < alphabet.length; i++) {
+            table[alphabet[i] & 0xFF] = (byte) (i & 0xFF);
+        }
+        return table;
     }
 
     private static class CharacterSets {

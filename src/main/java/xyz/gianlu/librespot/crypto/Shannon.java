@@ -16,10 +16,15 @@
 
 package xyz.gianlu.librespot.crypto;
 
+import xyz.gianlu.librespot.audio.decoders.NativeDecoders;
+
+import java.nio.ByteBuffer;
+
 /**
  * Implementation of the Shannon stream-cipher.
  * <p>
- * Based on original reference implementation in C.
+ * Uses native C implementation backed by a GC-managed 256-byte DirectByteBuffer when
+ * {@link NativeDecoders#isAvailable()} is true, with transparent pure-Java fallback.
  *
  * @author Felix Bruns (felixbruns@web.de)
  */
@@ -37,6 +42,7 @@ public class Shannon {
     private static final int INITKONST = 0x6996c53a; /* Value of konst to use during key loading. */
     private static final int KEYP = 13;         /* Where to insert key/MAC/counter words. */
 
+    private final ByteBuffer nativeState;
     private int[] R;     /* Working storage for the shift register. */
     private int[] CRC;   /* Working storage for CRC accumulation. */
     private int[] initR; /* Saved register contents. */
@@ -49,10 +55,26 @@ public class Shannon {
      * Create a new instance of the Shannon stream-cipher.
      */
     public Shannon() {
-        /* Registers with length N. */
-        this.R = new int[N];
-        this.CRC = new int[N];
-        this.initR = new int[N];
+        this(NativeDecoders.isAvailable());
+    }
+
+    /**
+     * Package-private constructor allowing parity tests/benchmarks to force pure-Java or native mode.
+     */
+    Shannon(boolean useNative) {
+        if (useNative && NativeDecoders.isAvailable()) {
+            this.nativeState = ByteBuffer.allocateDirect(NativeDecoders.SHANNON_STATE_STRIDE);
+        } else {
+            this.nativeState = null;
+            /* Registers with length N. */
+            this.R = new int[N];
+            this.CRC = new int[N];
+            this.initR = new int[N];
+        }
+    }
+
+    boolean isNative() {
+        return nativeState != null;
     }
 
     /* Nonlinear transform (sbox) of a word. There are two slightly different combinations. */
@@ -244,6 +266,10 @@ public class Shannon {
 
     /* Set key */
     public void key(byte[] key) {
+        if (nativeState != null) {
+            NativeDecoders.nativeShannonKey(nativeState, 0, key);
+            return;
+        }
         /* Initializet known state. */
         this.initState();
 
@@ -262,6 +288,10 @@ public class Shannon {
 
     /* Set IV */
     public void nonce(byte[] nonce) {
+        if (nativeState != null) {
+            NativeDecoders.nativeShannonNonce(nativeState, 0, nonce);
+            return;
+        }
         /* Reload register state. */
         this.reloadState();
 
@@ -283,6 +313,10 @@ public class Shannon {
      * Note: doesn't play well with MAC functions.
      */
     public void stream(byte[] buffer) {
+        if (nativeState != null) {
+            NativeDecoders.nativeShannonStream(nativeState, 0, buffer, buffer.length);
+            return;
+        }
         int i = 0, j, n = buffer.length;
 
         /* Handle any previously buffered bytes. */
@@ -336,6 +370,10 @@ public class Shannon {
      * Note that plaintext is accumulated for MAC.
      */
     public void macOnly(byte[] buffer) {
+        if (nativeState != null) {
+            NativeDecoders.nativeShannonMacOnly(nativeState, 0, buffer, buffer.length);
+            return;
+        }
         int i = 0, j, n = buffer.length;
         int t;
 
@@ -407,6 +445,10 @@ public class Shannon {
      * Note that plaintext is accumulated for MAC.
      */
     public void encrypt(byte[] buffer, int n) {
+        if (nativeState != null) {
+            NativeDecoders.nativeShannonEncrypt(nativeState, 0, buffer, n);
+            return;
+        }
         int i = 0, j;
         int t;
 
@@ -494,6 +536,10 @@ public class Shannon {
      * Note that plaintext is accumulated for MAC.
      */
     public void decrypt(byte[] buffer, int n) {
+        if (nativeState != null) {
+            NativeDecoders.nativeShannonDecrypt(nativeState, 0, buffer, n);
+            return;
+        }
         int i = 0, j;
         int t;
 
@@ -583,6 +629,10 @@ public class Shannon {
      * encrypted zero bytes, so plaintext (zero) is accumulated.
      */
     public void finish(byte[] buffer, int n) {
+        if (nativeState != null) {
+            NativeDecoders.nativeShannonFinish(nativeState, 0, buffer, n);
+            return;
+        }
         int i = 0, j;
 
         /* Handle any previously buffered bytes. */

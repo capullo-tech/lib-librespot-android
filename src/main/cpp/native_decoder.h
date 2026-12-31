@@ -12,6 +12,7 @@ enum class CodecType : int32_t {
     VORBIS = 0,
     MP3 = 1,
     FLAC = 2,
+    AAC = 3,
 };
 
 class NativeDecoder {
@@ -64,6 +65,8 @@ NativeDecoder* createMp3Decoder(JNIEnv* env, int32_t baseOffset, int32_t totalSt
                                 float normalizationFactor, int32_t durationMs);
 NativeDecoder* createFlacDecoder(JNIEnv* env, int32_t baseOffset, int32_t totalStreamSize,
                                  float normalizationFactor, int32_t durationMs);
+NativeDecoder* createAacDecoder(JNIEnv* env, int32_t baseOffset, int32_t totalStreamSize,
+                                float normalizationFactor, int32_t durationMs);
 
 }  // namespace librespot
 

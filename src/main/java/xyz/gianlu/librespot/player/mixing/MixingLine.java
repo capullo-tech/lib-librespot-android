@@ -223,6 +223,7 @@ public final class MixingLine extends InputStream {
     }
 
     public void setGlobalGain(float gain) {
+        if (gain == gg) return;
         gg = gain;
         if (useNative) {
             long handle = acquireNativeHandle();
@@ -288,17 +289,39 @@ public final class MixingLine extends InputStream {
         return NativeDecoders.CONV_NONE;
     }
 
+    private static boolean canNativeConvertOrResample(@NotNull OutputAudioFormat from, @NotNull OutputAudioFormat to) {
+        if (from.isBigEndian() || to.isBigEndian()) return false;
+        if (from.getEncoding() != to.getEncoding()) return false;
+        if (to.getSampleSizeInBits() != 16 || to.getChannels() != 2) {
+            return StreamConverter.canConvert(from, to);
+        }
+        int bitsFrom = from.getSampleSizeInBits();
+        int chFrom = from.getChannels();
+        return (bitsFrom == 16 || bitsFrom == 8) && (chFrom == 1 || chFrom == 2)
+                && from.getSampleRate() > 0 && to.getSampleRate() > 0;
+    }
+
     @Nullable
     private StreamConverter setFormat(@NotNull OutputAudioFormat format, @NotNull MixingOutput from) {
         if (this.format == null) {
             this.format = format;
             from.nativeConversion = NativeDecoders.CONV_NONE;
+            from.nativeInSampleRate = Math.round(format.getSampleRate());
+            from.nativeOutSampleRate = Math.round(format.getSampleRate());
             return null;
         } else if (!this.format.matches(format)) {
-            if (StreamConverter.canConvert(format, this.format)) {
+            if (useNative && canNativeConvertOrResample(format, this.format)) {
+                LOGGER.info("Native converting/resampling, '{}' -> '{}'", format, this.format);
+                from.nativeConversion = resolveNativeConversion(format, this.format);
+                from.nativeInSampleRate = Math.round(format.getSampleRate());
+                from.nativeOutSampleRate = Math.round(this.format.getSampleRate());
+                return null;
+            } else if (StreamConverter.canConvert(format, this.format)) {
                 LOGGER.info("Converting, '{}' -> '{}'", format, this.format);
                 if (useNative) {
                     from.nativeConversion = resolveNativeConversion(format, this.format);
+                    from.nativeInSampleRate = Math.round(format.getSampleRate());
+                    from.nativeOutSampleRate = Math.round(this.format.getSampleRate());
                     return null;
                 }
                 return StreamConverter.converter(format, this.format);
@@ -309,11 +332,15 @@ public final class MixingLine extends InputStream {
                 LOGGER.info("Switching format, '{}' -> '{}'", this.format, format);
                 this.format = format;
                 from.nativeConversion = NativeDecoders.CONV_NONE;
+                from.nativeInSampleRate = Math.round(format.getSampleRate());
+                from.nativeOutSampleRate = Math.round(format.getSampleRate());
                 switchFormat = true;
                 return null;
             }
         } else {
             from.nativeConversion = NativeDecoders.CONV_NONE;
+            from.nativeInSampleRate = Math.round(format.getSampleRate());
+            from.nativeOutSampleRate = Math.round(this.format.getSampleRate());
             return null;
         }
     }
@@ -321,6 +348,8 @@ public final class MixingLine extends InputStream {
     public abstract static class MixingOutput extends OutputStream {
         StreamConverter converter = null;
         int nativeConversion = NativeDecoders.CONV_NONE;
+        int nativeInSampleRate = 0;
+        int nativeOutSampleRate = 0;
 
         @Override
         public final void write(int b) {
@@ -415,7 +444,8 @@ public final class MixingLine extends InputStream {
                 long handle = acquireNativeHandle();
                 if (handle != 0) {
                     try {
-                        NativeDecoders.nativeMixerSetEnabled(handle, 0, enabled, nativeConversion);
+                        NativeDecoders.nativeMixerSetChannelFormat(
+                                handle, 0, enabled, nativeConversion, nativeInSampleRate, nativeOutSampleRate);
                     } finally {
                         releaseNativeHandle();
                     }
@@ -426,7 +456,7 @@ public final class MixingLine extends InputStream {
 
         @Override
         public void gain(float gain) {
-            if (fout == null || fout != this) return;
+            if (fout == null || fout != this || gain == fg) return;
             fg = gain;
             if (useNative) {
                 long handle = acquireNativeHandle();
@@ -534,7 +564,8 @@ public final class MixingLine extends InputStream {
                 long handle = acquireNativeHandle();
                 if (handle != 0) {
                     try {
-                        NativeDecoders.nativeMixerSetEnabled(handle, 1, enabled, nativeConversion);
+                        NativeDecoders.nativeMixerSetChannelFormat(
+                                handle, 1, enabled, nativeConversion, nativeInSampleRate, nativeOutSampleRate);
                     } finally {
                         releaseNativeHandle();
                     }
@@ -545,7 +576,7 @@ public final class MixingLine extends InputStream {
 
         @Override
         public void gain(float gain) {
-            if (sout == null || sout != this) return;
+            if (sout == null || sout != this || gain == sg) return;
             sg = gain;
             if (useNative) {
                 long handle = acquireNativeHandle();

@@ -13,6 +13,9 @@ public final class NativeDecoders {
     static final int CODEC_VORBIS = 0;
     static final int CODEC_MP3 = 1;
     static final int CODEC_FLAC = 2;
+    static final int CODEC_AAC = 3;
+
+    public static final int SHANNON_STATE_STRIDE = 256;
 
     public static final int CONV_NONE = 0;
     public static final int CONV_MONO_TO_STEREO_16 = 1;
@@ -86,6 +89,10 @@ public final class NativeDecoders {
     public static native void nativeMixerOpenChannel(long mixerHandle, int ch);
 
     public static native void nativeMixerSetEnabled(long mixerHandle, int ch, boolean enabled, int conversionMode);
+
+    public static native void nativeMixerSetChannelFormat(
+            long mixerHandle, int ch, boolean enabled, int conversionMode, int inSampleRate, int outSampleRate
+    );
 
     public static native void nativeMixerSetChannelGain(long mixerHandle, int ch, float gain);
 
@@ -184,4 +191,32 @@ public final class NativeDecoders {
     );
 
     public static native int nativeChunkStoreResidentCount(long handle);
+
+    // --- Native Shannon + CipherPair JNI ---
+
+    public static native void nativeShannonKey(ByteBuffer stateBuf, int stateOffset, byte[] key);
+
+    public static native void nativeShannonNonce(ByteBuffer stateBuf, int stateOffset, byte[] nonce);
+
+    public static native void nativeShannonStream(ByteBuffer stateBuf, int stateOffset, byte[] buf, int len);
+
+    public static native void nativeShannonMacOnly(ByteBuffer stateBuf, int stateOffset, byte[] buf, int len);
+
+    public static native void nativeShannonEncrypt(ByteBuffer stateBuf, int stateOffset, byte[] buf, int len);
+
+    public static native void nativeShannonDecrypt(ByteBuffer stateBuf, int stateOffset, byte[] buf, int len);
+
+    public static native void nativeShannonFinish(ByteBuffer stateBuf, int stateOffset, byte[] macOut, int len);
+
+    public static native boolean nativeCipherPairEncryptPacket(
+            ByteBuffer stateBuf, int nonce, byte cmd, byte[] payload, int payloadLen, byte[] outFrame
+    );
+
+    public static native int nativeCipherPairDecryptHeader(
+            ByteBuffer stateBuf, int nonce, byte[] header3
+    );
+
+    public static native boolean nativeCipherPairDecryptPayloadAndVerifyMac(
+            ByteBuffer stateBuf, byte[] payload, int payloadLen, byte[] wireMac4
+    );
 }

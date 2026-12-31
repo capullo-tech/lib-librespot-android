@@ -7,6 +7,8 @@
 #include <cstdint>
 #include <mutex>
 
+#include "resampler.h"
+
 namespace librespot {
 
 // Power-of-2 blocking ring buffer with two-segment memcpy and zero-copy SIMD reads.
@@ -29,9 +31,11 @@ public:
     // Returns false if closed before writing.
     bool write(const uint8_t* src, size_t len);
 
-    // Block until `bytes` are available, disabled, or closed; reads & applies SIMD gain into dst.
+    // Block until `bytes` are available, disabled, or closed; reads & applies SIMD gain
+    // (with optional per-frame linear ramp from startGain -> endGain) into dst.
     // Returns bytes read (0 if disabled/closed).
-    size_t readGain(int16_t* dst, size_t bytes, float gain, const std::atomic<bool>& enabledFlag);
+    size_t readGainRamp(int16_t* dst, size_t bytes, float startGain, float endGain,
+                        int32_t frameSize, const std::atomic<bool>& enabledFlag);
 
     // Wait until at least `minBytes` are available, disabled, or closed.
     size_t waitAvailable(size_t minBytes, const std::atomic<bool>& enabledFlag);
@@ -68,7 +72,9 @@ enum class ChannelConversion : int32_t {
     S16_TO_S8 = 4,
 };
 
-// Dual-channel native mixing line backing MixingLine.java.
+// Dual-channel native mixing line backing MixingLine.java with per-channel SIMD
+// polyphase sample-rate conversion, per-frame smooth gain ramping, and soft-knee
+// crossfade peak limiting.
 class NativeMixingLine {
 public:
     NativeMixingLine() = default;
@@ -78,14 +84,15 @@ public:
     NativeMixingLine& operator=(const NativeMixingLine&) = delete;
 
     void openChannel(int ch);
-    void setChannelEnabled(int ch, bool enabled, ChannelConversion conversion);
+    void setChannelEnabled(int ch, bool enabled, ChannelConversion conversion,
+                           int32_t inSampleRate = 0, int32_t outSampleRate = 0);
     void setChannelGain(int ch, float gain);
     void setGlobalGain(float gain);
 
     void emptyChannel(int ch);
     void clearChannel(int ch);
 
-    // Write PCM bytes into channel (0 or 1), applying inline format conversion if configured.
+    // Write PCM bytes into channel (0 or 1), applying inline format & sample-rate conversion if configured.
     bool writeChannel(int ch, const uint8_t* src, size_t len);
 
     // Read up to `maxBytes` (aligned to `frameSize`) of mixed S16LE PCM into `dst`.
@@ -97,15 +104,24 @@ public:
 
 private:
     bool isValidChannel(int ch) const { return ch == 0 || ch == 1; }
+    bool writeResampledStereo(int ch, const int16_t* stereoSrc, int32_t stereoFrames);
 
     NativeRingBuffer channels_[2];
+    NativeResampler resamplers_[2];
+    std::mutex resamplerMu_[2];
+
     std::atomic<bool> enabled_[2]{ {false}, {false} };
     std::atomic<int32_t> conversion_[2]{ {0}, {0} };
     std::atomic<float> channelGain_[2]{ {1.0f}, {1.0f} };
+    std::atomic<bool> channelGainReset_[2]{ {true}, {true} };
     std::atomic<float> globalGain_{1.0f};
     std::atomic<bool> shutdown_{false};
 
+    // Smoothed gain state (only touched under readMu_)
     std::mutex readMu_;
+    float currentChannelGain_[2]{ 1.0f, 1.0f };
+    float currentGlobalGain_ = 1.0f;
+    bool globalGainInit_ = false;
 };
 
 }  // namespace librespot
