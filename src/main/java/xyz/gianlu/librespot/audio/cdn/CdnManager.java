@@ -20,11 +20,13 @@ import com.google.protobuf.ByteString;
 import com.spotify.metadata.Metadata;
 import com.spotify.storage.StorageResolve.StorageResolveResponse;
 import okhttp3.*;
+import okio.BufferedSource;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import xyz.gianlu.librespot.audio.*;
+import xyz.gianlu.librespot.audio.decoders.NativeDecoders;
 import xyz.gianlu.librespot.audio.decrypt.AesAudioDecrypt;
 import xyz.gianlu.librespot.audio.decrypt.AudioDecrypt;
 import xyz.gianlu.librespot.audio.decrypt.NoopAudioDecrypt;
@@ -40,9 +42,11 @@ import java.io.Closeable;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
@@ -61,14 +65,21 @@ import static xyz.gianlu.librespot.audio.storage.ChannelManager.CHUNK_SIZE;
 public class CdnManager implements Closeable {
     private static final Logger LOGGER = LoggerFactory.getLogger(CdnManager.class);
     /**
-     * Maximum number of decrypted 128 KB chunks kept in Java heap per track when disk caching is
+     * Maximum number of decrypted 128 KB chunks kept in memory per track when disk caching is
      * enabled (32 chunks = 4 MB cap, preventing unbounded RAM growth on podcasts and FLAC tracks).
      */
     private static final int MAX_IN_MEMORY_CHUNKS = 32;
+    /**
+     * Maximum number of reusable 128 KB off-heap staging buffers pooled across CDN HTTP fetches
+     * and asynchronous cache writes (8 x 128 KB = 1 MB max).
+     */
+    private static final int MAX_POOLED_STAGE_BUFFERS = 8;
 
     private final Session session;
     private final ThreadPoolExecutor fetchExecutor;
     private final ThreadPoolExecutor cacheWriteExecutor;
+    private final ConcurrentLinkedQueue<ByteBuffer> directStagePool = new ConcurrentLinkedQueue<>();
+    private final AtomicInteger directStagePoolCount = new AtomicInteger(0);
 
     public CdnManager(@NotNull Session session) {
         this.session = session;
@@ -88,6 +99,27 @@ public class CdnManager implements Closeable {
     }
 
     @NotNull
+    private ByteBuffer acquireStageBuffer() {
+        ByteBuffer buf = directStagePool.poll();
+        if (buf != null) {
+            directStagePoolCount.decrementAndGet();
+            buf.clear();
+            return buf;
+        }
+        return ByteBuffer.allocateDirect(CHUNK_SIZE);
+    }
+
+    private void releaseStageBuffer(@Nullable ByteBuffer buf) {
+        if (buf == null || !buf.isDirect() || buf.capacity() < CHUNK_SIZE) return;
+        if (directStagePoolCount.incrementAndGet() <= MAX_POOLED_STAGE_BUFFERS) {
+            buf.clear();
+            directStagePool.offer(buf);
+        } else {
+            directStagePoolCount.decrementAndGet();
+        }
+    }
+
+    @NotNull
     ExecutorService fetchExecutor() {
         return fetchExecutor;
     }
@@ -96,6 +128,8 @@ public class CdnManager implements Closeable {
     public void close() {
         fetchExecutor.shutdown();
         cacheWriteExecutor.shutdown();
+        directStagePool.clear();
+        directStagePoolCount.set(0);
     }
 
     @NotNull
@@ -176,6 +210,16 @@ public class CdnManager implements Closeable {
         }
     }
 
+    private static class DirectInternalResponse {
+        private final int length;
+        private final Headers headers;
+
+        DirectInternalResponse(int length, Headers headers) {
+            this.length = length;
+            this.headers = headers;
+        }
+    }
+
     private class CdnUrl {
         private final ByteString fileId;
         private long expiration;
@@ -244,22 +288,33 @@ public class CdnManager implements Closeable {
     }
 
     public class Streamer implements DecodedAudioStream, GeneralWritableStream {
+        private static final int STORE_CLOSED_BIT = Integer.MIN_VALUE;
+        private static final int STORE_COUNT_MASK = Integer.MAX_VALUE;
+
         private final StreamId streamId;
         private final SuperAudioFormat format;
         private final AudioDecrypt audioDecrypt;
         private final CdnUrl cdnUrl;
         private final int size;
-        private final byte[][] buffer;
-        private final boolean[] available;
-        private final boolean[] requested;
-        private final boolean[] cachedOnDisk;
         private final int chunks;
         private final InternalStream internalStream;
         private final CacheManager.Handler cacheHandler;
         private final HaltListener haltListener;
 
+        // Native off-heap ChunkStore state (active whenever NativeDecoders.isAvailable())
+        private final boolean useNativeStore;
+        private final AtomicInteger nativeStoreState = new AtomicInteger(0);
+        private final Object nativeStoreCloseMonitor = new Object();
+        private volatile long nativeStoreHandle = 0;
+        private final ArrayList<ByteBuffer> slabViews = new ArrayList<>(40);
+
+        // Pure-Java fallback chunk state (null when useNativeStore == true)
+        private final byte[][] buffer;
+        private final boolean[] available;
+        private final boolean[] requested;
+        private final boolean[] cachedOnDisk;
         private final Object lruLock = new Object();
-        private final LinkedHashMap<Integer, Boolean> lruChunks = new LinkedHashMap<>(48, 0.75f, true);
+        private final LinkedHashMap<Integer, Boolean> lruChunks;
         private volatile int lastAccessedChunk = 0;
 
         private final AtomicInteger activeCacheOps = new AtomicInteger(0);
@@ -274,39 +329,73 @@ public class CdnManager implements Closeable {
             this.haltListener = haltListener;
             this.cacheHandler = cache != null ? cache.getHandler(streamId) : null;
 
+            final boolean nativeAvailable = NativeDecoders.isAvailable();
             boolean fromCache;
-            byte[] firstChunk;
+            byte[] firstChunkHeap = null;
+            ByteBuffer firstChunkDirect = null;
+            int firstChunkLen = 0;
+
             try {
                 byte[] sizeHeader;
                 if (cacheHandler != null && (sizeHeader = cacheHandler.getHeader(AudioFileFetch.HEADER_SIZE)) != null) {
                     size = ByteBuffer.wrap(sizeHeader).getInt() * 4;
                     chunks = (size + CHUNK_SIZE - 1) / CHUNK_SIZE;
 
-                    try {
-                        firstChunk = cacheHandler.readChunk(0);
-                        fromCache = true;
-                    } catch (IOException | CacheManager.BadChunkHashException ex) {
-                        LOGGER.error("Failed getting first chunk from cache.", ex);
-
-                        InternalResponse resp = request(0, CHUNK_SIZE - 1);
-                        firstChunk = resp.buffer;
-                        fromCache = false;
+                    if (nativeAvailable) {
+                        firstChunkDirect = acquireStageBuffer();
+                        try {
+                            firstChunkLen = cacheHandler.readChunkDirect(0, firstChunkDirect);
+                            fromCache = true;
+                        } catch (IOException | CacheManager.BadChunkHashException ex) {
+                            LOGGER.error("Failed getting first chunk from cache.", ex);
+                            DirectInternalResponse resp = requestDirect(0, CHUNK_SIZE - 1, firstChunkDirect);
+                            firstChunkLen = resp.length;
+                            fromCache = false;
+                        }
+                    } else {
+                        try {
+                            firstChunkHeap = cacheHandler.readChunk(0);
+                            fromCache = true;
+                        } catch (IOException | CacheManager.BadChunkHashException ex) {
+                            LOGGER.error("Failed getting first chunk from cache.", ex);
+                            InternalResponse resp = request(0, CHUNK_SIZE - 1);
+                            firstChunkHeap = resp.buffer;
+                            fromCache = false;
+                        }
                     }
                 } else {
-                    InternalResponse resp = request(0, CHUNK_SIZE - 1);
-                    String contentRange = resp.headers.get("Content-Range");
-                    if (contentRange == null)
-                        throw new IOException("Missing Content-Range header!");
+                    if (nativeAvailable) {
+                        firstChunkDirect = acquireStageBuffer();
+                        DirectInternalResponse resp = requestDirect(0, CHUNK_SIZE - 1, firstChunkDirect);
+                        String contentRange = resp.headers.get("Content-Range");
+                        if (contentRange == null)
+                            throw new IOException("Missing Content-Range header!");
 
-                    String[] split = Utils.split(contentRange, '/');
-                    size = Integer.parseInt(split[1]);
-                    chunks = (size + CHUNK_SIZE - 1) / CHUNK_SIZE;
+                        String[] split = Utils.split(contentRange, '/');
+                        size = Integer.parseInt(split[1]);
+                        chunks = (size + CHUNK_SIZE - 1) / CHUNK_SIZE;
 
-                    if (cacheHandler != null)
-                        cacheHandler.setHeader(AudioFileFetch.HEADER_SIZE, ByteBuffer.allocate(4).putInt(size / 4).array());
+                        if (cacheHandler != null)
+                            cacheHandler.setHeader(AudioFileFetch.HEADER_SIZE, ByteBuffer.allocate(4).putInt(size / 4).array());
 
-                    firstChunk = resp.buffer;
-                    fromCache = false;
+                        firstChunkLen = resp.length;
+                        fromCache = false;
+                    } else {
+                        InternalResponse resp = request(0, CHUNK_SIZE - 1);
+                        String contentRange = resp.headers.get("Content-Range");
+                        if (contentRange == null)
+                            throw new IOException("Missing Content-Range header!");
+
+                        String[] split = Utils.split(contentRange, '/');
+                        size = Integer.parseInt(split[1]);
+                        chunks = (size + CHUNK_SIZE - 1) / CHUNK_SIZE;
+
+                        if (cacheHandler != null)
+                            cacheHandler.setHeader(AudioFileFetch.HEADER_SIZE, ByteBuffer.allocate(4).putInt(size / 4).array());
+
+                        firstChunkHeap = resp.buffer;
+                        fromCache = false;
+                    }
                 }
 
                 if (audioDecrypt != null) {
@@ -317,19 +406,118 @@ public class CdnManager implements Closeable {
                     this.audioDecrypt = new NoopAudioDecrypt();
                 }
             } catch (IOException | CdnException | RuntimeException ex) {
+                releaseStageBuffer(firstChunkDirect);
                 if (keyFuture != null) keyFuture.cancel(true);
                 closeCacheHandlerOnce();
                 throw ex;
             }
 
-            available = new boolean[chunks];
-            requested = new boolean[chunks];
-            cachedOnDisk = new boolean[chunks];
-            buffer = new byte[chunks][];
-            internalStream = new InternalStream(session.configuration().retryOnChunkError);
+            long createdStore = nativeAvailable
+                    ? NativeDecoders.nativeChunkStoreCreate(size, CHUNK_SIZE, cacheHandler != null ? MAX_IN_MEMORY_CHUNKS : 0)
+                    : 0;
 
-            requested[0] = true;
-            writeChunk(firstChunk, 0, fromCache);
+            if (createdStore != 0) {
+                this.useNativeStore = true;
+                this.nativeStoreHandle = createdStore;
+                this.available = null;
+                this.requested = null;
+                this.cachedOnDisk = null;
+                this.buffer = null;
+                this.lruChunks = null;
+            } else {
+                this.useNativeStore = false;
+                this.available = new boolean[chunks];
+                this.requested = new boolean[chunks];
+                this.cachedOnDisk = new boolean[chunks];
+                this.buffer = new byte[chunks][];
+                this.lruChunks = new LinkedHashMap<>(48, 0.75f, true);
+            }
+
+            this.internalStream = new InternalStream(session.configuration().retryOnChunkError);
+
+            if (useNativeStore) {
+                // writeDirectChunk takes ownership of firstChunkDirect (either releasing it immediately or after async cache write).
+                writeDirectChunk(firstChunkDirect, firstChunkLen, 0, fromCache);
+            } else {
+                requested[0] = true;
+                if (firstChunkHeap != null) {
+                    writeChunk(firstChunkHeap, 0, fromCache);
+                } else if (firstChunkDirect != null) {
+                    byte[] copy = new byte[firstChunkLen];
+                    firstChunkDirect.position(0);
+                    firstChunkDirect.limit(firstChunkLen);
+                    firstChunkDirect.get(copy);
+                    releaseStageBuffer(firstChunkDirect);
+                    writeChunk(copy, 0, fromCache);
+                }
+            }
+        }
+
+        private long acquireStoreHandle() {
+            if (!useNativeStore) return 0;
+            while (true) {
+                int state = nativeStoreState.get();
+                if (state < 0) return 0;
+                if (nativeStoreState.compareAndSet(state, state + 1)) {
+                    return nativeStoreHandle;
+                }
+            }
+        }
+
+        private void releaseStoreHandle() {
+            if (nativeStoreState.decrementAndGet() == STORE_CLOSED_BIT) {
+                synchronized (nativeStoreCloseMonitor) {
+                    nativeStoreCloseMonitor.notifyAll();
+                }
+            }
+        }
+
+        private void closeNativeStore() {
+            if (!useNativeStore) return;
+            int prev;
+            do {
+                prev = nativeStoreState.get();
+                if (prev < 0) return;
+            } while (!nativeStoreState.compareAndSet(prev, prev | STORE_CLOSED_BIT));
+
+            long handleToShutdown = nativeStoreHandle;
+            if (handleToShutdown != 0) {
+                NativeDecoders.nativeChunkStoreShutdown(handleToShutdown);
+                synchronized (nativeStoreCloseMonitor) {
+                    while ((nativeStoreState.get() & STORE_COUNT_MASK) != 0) {
+                        try {
+                            nativeStoreCloseMonitor.wait();
+                        } catch (InterruptedException ex) {
+                            Thread.currentThread().interrupt();
+                            break;
+                        }
+                    }
+                    if ((nativeStoreState.get() & STORE_COUNT_MASK) == 0 && nativeStoreHandle != 0) {
+                        long h = nativeStoreHandle;
+                        nativeStoreHandle = 0;
+                        NativeDecoders.nativeChunkStoreRelease(h);
+                    }
+                }
+            }
+            synchronized (slabViews) {
+                slabViews.clear();
+            }
+        }
+
+        @Nullable
+        private ByteBuffer getSlabBuffer(long handle, int slabId) {
+            if (slabId < 0) return null;
+            synchronized (slabViews) {
+                while (slabViews.size() <= slabId) {
+                    slabViews.add(null);
+                }
+                ByteBuffer view = slabViews.get(slabId);
+                if (view == null) {
+                    view = NativeDecoders.nativeChunkStoreGetSlabBuffer(handle, slabId);
+                    slabViews.set(slabId, view);
+                }
+                return view;
+            }
         }
 
         @NotNull
@@ -379,7 +567,9 @@ public class CdnManager implements Closeable {
                     try {
                         if (!streamClosed.get()) {
                             cacheHandler.writeChunk(encryptedChunk, chunkIndex);
-                            cachedOnDisk[chunkIndex] = true;
+                            if (cachedOnDisk != null) {
+                                cachedOnDisk[chunkIndex] = true;
+                            }
                         }
                     } catch (IOException ex) {
                         if (!streamClosed.get()) {
@@ -394,8 +584,45 @@ public class CdnManager implements Closeable {
             }
         }
 
+        /**
+         * Takes ownership of {@code encryptedStageBuf} and always returns it to {@code directStagePool}.
+         */
+        private void scheduleAsyncDirectCacheWrite(@NotNull ByteBuffer encryptedStageBuf, int len, int chunkIndex) {
+            if (!tryAcquireCacheOp()) {
+                releaseStageBuffer(encryptedStageBuf);
+                return;
+            }
+            try {
+                cacheWriteExecutor.execute(() -> {
+                    try {
+                        if (!streamClosed.get()) {
+                            cacheHandler.writeChunkDirect(encryptedStageBuf, len, chunkIndex);
+                            long handle = acquireStoreHandle();
+                            if (handle != 0) {
+                                try {
+                                    NativeDecoders.nativeChunkStoreMarkCachedOnDisk(handle, chunkIndex);
+                                } finally {
+                                    releaseStoreHandle();
+                                }
+                            }
+                        }
+                    } catch (IOException ex) {
+                        if (!streamClosed.get()) {
+                            LOGGER.warn("Failed writing direct chunk to cache! {index: {}}", chunkIndex, ex);
+                        }
+                    } finally {
+                        releaseStageBuffer(encryptedStageBuf);
+                        releaseCacheOp();
+                    }
+                });
+            } catch (RejectedExecutionException ex) {
+                releaseStageBuffer(encryptedStageBuf);
+                releaseCacheOp();
+            }
+        }
+
         private void touchAndMaybeEvict(int chunkIndex) {
-            if (cacheHandler == null) return;
+            if (useNativeStore || cacheHandler == null) return;
             int activeChunk = lastAccessedChunk;
             synchronized (lruLock) {
                 lruChunks.put(chunkIndex, Boolean.TRUE);
@@ -404,8 +631,6 @@ public class CdnManager implements Closeable {
                 Iterator<Map.Entry<Integer, Boolean>> it = lruChunks.entrySet().iterator();
                 while (lruChunks.size() > MAX_IN_MEMORY_CHUNKS && it.hasNext()) {
                     int candidate = it.next().getKey();
-                    // Keep chunk 0 (headers), chunks not yet persisted to disk, and the active
-                    // playback + preload window resident in RAM.
                     if (candidate == 0) continue;
                     if (!cachedOnDisk[candidate]) continue;
                     if (candidate >= activeChunk - 1 && candidate <= activeChunk + 4) continue;
@@ -416,19 +641,77 @@ public class CdnManager implements Closeable {
             }
         }
 
+        /**
+         * Decrypts an off-heap staging buffer into a recycled native chunk slab and publishes it.
+         * Always consumes ownership of {@code stageBuf}.
+         */
+        private void writeDirectChunk(@NotNull ByteBuffer stageBuf, int len, int chunkIndex, boolean cached) throws IOException {
+            if (internalStream.isClosed()) {
+                releaseStageBuffer(stageBuf);
+                return;
+            }
+
+            long handle = acquireStoreHandle();
+            if (handle == 0) {
+                releaseStageBuffer(stageBuf);
+                return;
+            }
+
+            int slabId = -1;
+            boolean transferredStageToCache = false;
+            try {
+                slabId = NativeDecoders.nativeChunkStoreAcquireSlab(handle);
+                if (slabId < 0) {
+                    throw new IOException("Failed acquiring native chunk slab for chunk " + chunkIndex);
+                }
+                ByteBuffer slabBuf = getSlabBuffer(handle, slabId);
+                if (slabBuf == null) {
+                    throw new IOException("Failed mapping native chunk slab " + slabId);
+                }
+
+                // Decrypt directly from off-heap stageBuf -> off-heap slabBuf (zero heap allocations).
+                audioDecrypt.decryptChunkDirect(chunkIndex, stageBuf, slabBuf, len);
+
+                int publishedSlabId = slabId;
+                slabId = -1; // Ownership transfers to publishNativeChunk
+                internalStream.publishNativeChunk(chunkIndex, publishedSlabId, len, cached);
+
+                if (!cached && cacheHandler != null) {
+                    transferredStageToCache = true;
+                    scheduleAsyncDirectCacheWrite(stageBuf, len, chunkIndex);
+                }
+            } finally {
+                if (slabId >= 0) {
+                    NativeDecoders.nativeChunkStoreReleaseSlab(handle, slabId);
+                }
+                releaseStoreHandle();
+                if (!transferredStageToCache) {
+                    releaseStageBuffer(stageBuf);
+                }
+            }
+        }
+
         @Override
         public void writeChunk(@NotNull byte[] chunk, int chunkIndex, boolean cached) throws IOException {
             if (internalStream.isClosed()) return;
 
             LOGGER.trace("Chunk {}/{} completed, cached: {}, stream: {}", chunkIndex, chunks, cached, describe());
 
+            if (useNativeStore) {
+                ByteBuffer stageBuf = acquireStageBuffer();
+                stageBuf.position(0);
+                stageBuf.limit(chunk.length);
+                stageBuf.put(chunk);
+                stageBuf.flip();
+                writeDirectChunk(stageBuf, chunk.length, chunkIndex, cached);
+                return;
+            }
+
             byte[] decrypted;
             if (!cached && cacheHandler != null) {
                 if (audioDecrypt instanceof NoopAudioDecrypt) {
                     decrypted = chunk;
                 } else {
-                    // Decrypt out-of-place so the decoder wakes immediately while the untouched
-                    // ciphertext is persisted to disk asynchronously.
                     decrypted = new byte[chunk.length];
                     audioDecrypt.decryptChunk(chunkIndex, chunk, decrypted);
                 }
@@ -472,8 +755,14 @@ public class CdnManager implements Closeable {
             if (tryAcquireCacheOp()) {
                 try {
                     if (cacheHandler.hasChunk(index)) {
-                        cacheHandler.readChunk(index, this);
-                        return;
+                        if (useNativeStore) {
+                            if (readCachedChunkDirectlyIntoStore(index)) {
+                                return;
+                            }
+                        } else {
+                            cacheHandler.readChunk(index, this);
+                            return;
+                        }
                     }
                 } catch (IOException | CacheManager.BadChunkHashException ex) {
                     if (internalStream.isClosed()) return;
@@ -485,6 +774,22 @@ public class CdnManager implements Closeable {
 
             if (internalStream.isClosed()) return;
 
+            if (useNativeStore) {
+                ByteBuffer stageBuf = acquireStageBuffer();
+                boolean handedOff = false;
+                try {
+                    DirectInternalResponse resp = requestDirect(index, stageBuf);
+                    handedOff = true;
+                    writeDirectChunk(stageBuf, resp.length, index, false);
+                } catch (IOException | CdnException ex) {
+                    if (!handedOff) releaseStageBuffer(stageBuf);
+                    if (internalStream.isClosed()) return;
+                    LOGGER.error("Failed requesting chunk from network, index: {}", index, ex);
+                    internalStream.notifyChunkError(index, new AbsChunkedInputStream.ChunkException(ex));
+                }
+                return;
+            }
+
             try {
                 InternalResponse resp = request(index);
                 writeChunk(resp.buffer, index, false);
@@ -492,6 +797,65 @@ public class CdnManager implements Closeable {
                 if (internalStream.isClosed()) return;
                 LOGGER.error("Failed requesting chunk from network, index: {}", index, ex);
                 internalStream.notifyChunkError(index, new AbsChunkedInputStream.ChunkException(ex));
+            }
+        }
+
+        /**
+         * Zero-copy cache hit fast path: POSIX pread -> native slab -> in-place AES-CTR -> publish.
+         */
+        private boolean readCachedChunkDirectlyIntoStore(int index) throws IOException, CacheManager.BadChunkHashException {
+            long handle = acquireStoreHandle();
+            if (handle == 0) return false;
+            int slabId = -1;
+            try {
+                slabId = NativeDecoders.nativeChunkStoreAcquireSlab(handle);
+                if (slabId < 0) return false;
+                ByteBuffer slabBuf = getSlabBuffer(handle, slabId);
+                if (slabBuf == null) return false;
+
+                int readLen = cacheHandler.readChunkDirect(index, slabBuf);
+                audioDecrypt.decryptChunkDirect(index, slabBuf, slabBuf, readLen);
+
+                int publishedSlabId = slabId;
+                slabId = -1;
+                internalStream.publishNativeChunk(index, publishedSlabId, readLen, true);
+                return true;
+            } finally {
+                if (slabId >= 0) {
+                    NativeDecoders.nativeChunkStoreReleaseSlab(handle, slabId);
+                }
+                releaseStoreHandle();
+            }
+        }
+
+        @NotNull
+        private DirectInternalResponse requestDirect(int chunk, @NotNull ByteBuffer dst) throws IOException, CdnException {
+            return requestDirect(CHUNK_SIZE * chunk, (chunk + 1) * CHUNK_SIZE - 1, dst);
+        }
+
+        @NotNull
+        private DirectInternalResponse requestDirect(int rangeStart, int rangeEnd, @NotNull ByteBuffer dst) throws IOException, CdnException {
+            try (Response resp = session.client().newCall(new Request.Builder().get().url(cdnUrl.url())
+                    .header("Range", "bytes=" + rangeStart + "-" + rangeEnd)
+                    .build()).execute()) {
+
+                if (resp.code() != 206)
+                    throw new IOException(resp.code() + ": " + resp.message());
+
+                ResponseBody body = resp.body();
+                if (body == null)
+                    throw new IOException("Response body is empty!");
+
+                BufferedSource source = body.source();
+                dst.clear();
+                int total = 0;
+                while (dst.hasRemaining()) {
+                    int n = source.read(dst);
+                    if (n == -1) break;
+                    total += n;
+                }
+                dst.flip();
+                return new DirectInternalResponse(total, resp.headers());
             }
         }
 
@@ -528,12 +892,26 @@ public class CdnManager implements Closeable {
             }
 
             @Override
+            protected long acquireNativeChunkStore() {
+                return acquireStoreHandle();
+            }
+
+            @Override
+            protected void releaseNativeChunkStore(long handle) {
+                releaseStoreHandle();
+            }
+
+            @Override
             public void close() {
                 streamClosed.set(true);
                 super.close();
-                clearBuffers();
-                synchronized (lruLock) {
-                    lruChunks.clear();
+                if (useNativeStore) {
+                    closeNativeStore();
+                } else {
+                    clearBuffers();
+                    synchronized (lruLock) {
+                        lruChunks.clear();
+                    }
                 }
 
                 if (activeCacheOps.get() == 0) {

@@ -5,9 +5,12 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "native_chunk_store.h"
+
 namespace librespot {
 
-// Buffered, lazy-seeking adapter over Java NativeDecoderBase.jniRead / jniSeek.
+// Buffered, lazy-seeking adapter over Java NativeDecoderBase.jniRead / jniSeek,
+// with a direct zero-upcall fast path when backed by a NativeChunkStore.
 // Maps logical stream range [0, logicalSize_) onto underlying SeekableInputStream
 // range [baseOffset_, baseOffset_ + logicalSize_).
 class StreamReader {
@@ -22,7 +25,10 @@ public:
     StreamReader(const StreamReader&) = delete;
     StreamReader& operator=(const StreamReader&) = delete;
 
-    bool isValid() const { return javaReadBuf_ != nullptr; }
+    // Attach a ref-counted NativeChunkStore for direct zero-upcall reads.
+    void attachChunkStore(NativeChunkStore* store);
+
+    bool isValid() const { return true; }
 
     // Bind the active JNIEnv + Java NativeDecoderBase instance for the duration of a JNI call.
     void bind(JNIEnv* env, jobject javaDecoder) {
@@ -53,10 +59,13 @@ public:
 private:
     bool flushLazySeek();
     size_t refillBuffer();
+    size_t readFromChunkStore(void* dst, size_t bytesToRead);
 
     JNIEnv* env_ = nullptr;
     jobject javaDecoder_ = nullptr;
     jbyteArray javaReadBuf_ = nullptr;
+    NativeChunkStore* chunkStore_ = nullptr;
+    int32_t lastPrefetchChunk_ = -1;
 
     int32_t initialBaseOffset_ = 0;
     int32_t totalStreamSize_ = 0;

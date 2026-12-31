@@ -16,6 +16,8 @@
 
 package xyz.gianlu.librespot.audio.decrypt;
 
+import java.nio.ByteBuffer;
+
 /**
  * @author Gianlu
  */
@@ -28,6 +30,23 @@ public final class NoopAudioDecrypt implements AudioDecrypt {
     public void decryptChunk(int chunkIndex, byte[] src, byte[] dst) {
         if (src != dst) {
             System.arraycopy(src, 0, dst, 0, src.length);
+        }
+    }
+
+    @Override
+    public void decryptChunkDirect(int chunkIndex, ByteBuffer src, ByteBuffer dst, int len) {
+        if (len <= 0) return;
+        if (src != dst) {
+            ByteBuffer inView = src.duplicate();
+            inView.position(0);
+            inView.limit(len);
+            dst.position(0);
+            dst.limit(len);
+            dst.put(inView);
+            dst.flip();
+        } else {
+            dst.position(0);
+            dst.limit(len);
         }
     }
 
