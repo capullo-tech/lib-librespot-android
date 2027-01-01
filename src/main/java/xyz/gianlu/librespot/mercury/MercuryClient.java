@@ -17,7 +17,6 @@
 package xyz.gianlu.librespot.mercury;
 
 import com.google.protobuf.InvalidProtocolBufferException;
-import com.google.protobuf.MessageLite;
 import com.spotify.Mercury;
 import com.spotify.Pubsub;
 import org.jetbrains.annotations.NotNull;
@@ -109,24 +108,6 @@ public final class MercuryClient implements PacketsReceiver, Closeable {
             send(request.request, resp -> {
                 if (resp.statusCode >= 200 && resp.statusCode < 300) callback.response(request.instantiate(resp));
                 else callback.exception(new MercuryException(resp));
-            });
-        } catch (IOException ex) {
-            callback.exception(ex);
-        }
-    }
-
-    public <P extends MessageLite> void send(@NotNull ProtobufMercuryRequest<P> request, @NotNull ProtoCallback<P> callback) {
-        try {
-            send(request.request, resp -> {
-                if (resp.statusCode >= 200 && resp.statusCode < 300) {
-                    try {
-                        callback.response(new ProtoWrapperResponse<>(request.parser.parseFrom(resp.payload.stream())));
-                    } catch (InvalidProtocolBufferException ex) {
-                        callback.exception(ex);
-                    }
-                } else {
-                    callback.exception(new MercuryException(resp));
-                }
             });
         } catch (IOException ex) {
             callback.exception(ex);
@@ -275,12 +256,6 @@ public final class MercuryClient implements PacketsReceiver, Closeable {
         void exception(@NotNull Exception ex);
     }
 
-    public interface ProtoCallback<M extends MessageLite> {
-        void response(@NotNull ProtoWrapperResponse<M> proto);
-
-        void exception(@NotNull Exception ex);
-    }
-
     public interface Callback {
         void response(@NotNull Response response);
     }
@@ -302,19 +277,6 @@ public final class MercuryClient implements PacketsReceiver, Closeable {
                 reference.wait(MERCURY_REQUEST_TIMEOUT);
                 return reference.get();
             }
-        }
-    }
-
-    public static class ProtoWrapperResponse<P extends MessageLite> {
-        private final P proto;
-
-        ProtoWrapperResponse(@NotNull P proto) {
-            this.proto = proto;
-        }
-
-        @NotNull
-        public P proto() {
-            return proto;
         }
     }
 

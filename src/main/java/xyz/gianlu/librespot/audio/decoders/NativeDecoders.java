@@ -64,7 +64,22 @@ public final class NativeDecoders {
             int maxBytes
     );
 
+    static native long nativeDecodePacked(
+            long handle,
+            NativeDecoderBase decoder,
+            byte[] outPcmBytes,
+            int maxBytes
+    );
+
     public static native int nativeDecodeToMixer(
+            long decoderHandle,
+            Object javaDecoder,
+            long mixerHandle,
+            int channelIdx,
+            int maxBytes
+    );
+
+    public static native long nativeDecodeToMixerPacked(
             long decoderHandle,
             Object javaDecoder,
             long mixerHandle,

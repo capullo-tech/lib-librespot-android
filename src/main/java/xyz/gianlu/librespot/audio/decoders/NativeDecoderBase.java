@@ -145,20 +145,20 @@ abstract class NativeDecoderBase extends Decoder {
         if (out instanceof MixingLine.MixingOutput) {
             MixingLine.MixingOutput mixOut = (MixingLine.MixingOutput) out;
             if (mixOut.isNativeDirectEligible()) {
-                int bytesProduced;
+                long packed;
                 synchronized (nativeLock) {
                     if (closed || nativeHandle == 0) return -1;
-                    bytesProduced = mixOut.decodeDirectlyFrom(nativeHandle, this, PCM_BUFFER_BYTES);
-                    if (bytesProduced > 0) {
-                        currentTimeMs = NativeDecoders.nativeGetTimeMs(nativeHandle);
+                    packed = mixOut.decodeDirectlyFromPacked(nativeHandle, this, PCM_BUFFER_BYTES);
+                    if (packed > 0) {
+                        currentTimeMs = (int) (packed >>> 32);
                     }
                 }
-                if (bytesProduced == 0) return -1;
-                if (bytesProduced < 0) {
+                if (packed == 0) return -1;
+                if (packed < 0) {
                     if (closed) return -1;
                     throw new IOException("Native decoder failed reading stream");
                 }
-                return bytesProduced;
+                return (int) (packed & 0xFFFFFFFFL);
             }
         }
 
@@ -166,23 +166,24 @@ abstract class NativeDecoderBase extends Decoder {
             pcmBuffer = new byte[PCM_BUFFER_BYTES];
         }
 
-        int bytesProduced;
+        long packed;
         synchronized (nativeLock) {
             if (closed || nativeHandle == 0) return -1;
-            bytesProduced = NativeDecoders.nativeDecode(nativeHandle, this, pcmBuffer, pcmBuffer.length);
-            if (bytesProduced > 0) {
-                currentTimeMs = NativeDecoders.nativeGetTimeMs(nativeHandle);
+            packed = NativeDecoders.nativeDecodePacked(nativeHandle, this, pcmBuffer, pcmBuffer.length);
+            if (packed > 0) {
+                currentTimeMs = (int) (packed >>> 32);
             }
         }
 
-        if (bytesProduced == 0) {
+        if (packed == 0) {
             return -1;
         }
-        if (bytesProduced < 0) {
+        if (packed < 0) {
             if (closed) return -1;
             throw new IOException("Native decoder failed reading stream");
         }
 
+        int bytesProduced = (int) (packed & 0xFFFFFFFFL);
         out.write(pcmBuffer, 0, bytesProduced);
         return bytesProduced;
     }

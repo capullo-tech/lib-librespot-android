@@ -5,8 +5,11 @@
     public <init>(xyz.gianlu.librespot.player.decoders.SeekableInputStream, float, int);
 }
 
-# JNI native decoder bridge and callbacks invoked from liblibrespot_decoders.so
+# JNI native decoder and crypto bridges invoked from liblibrespot_decoders.so
 -keep class xyz.gianlu.librespot.audio.decoders.NativeDecoders {
+    native <methods>;
+}
+-keep class xyz.gianlu.librespot.crypto.NativeCrypto {
     native <methods>;
 }
 -keepclassmembers class xyz.gianlu.librespot.audio.decoders.NativeDecoderBase {

@@ -94,6 +94,9 @@ add_library(librespot_decoders SHARED
     native_cache.cpp
     native_chunk_store.cpp
     native_shannon.cpp
+    aes_ctr.cpp
+    sha_hash.cpp
+    crypto_jni.cpp
 )
 target_include_directories(librespot_decoders PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}"
@@ -117,6 +120,7 @@ target_link_libraries(librespot_decoders PRIVATE
     ogg
     dr_codecs
     mediandk
+    z
     m
     log
 )

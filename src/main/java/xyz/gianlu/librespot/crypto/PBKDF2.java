@@ -98,10 +98,26 @@ public class PBKDF2 {
     }
 
     public static byte[] HmacSHA1(byte[] P, byte[] S, int c, int dkLen) {
+        if (NativeCrypto.isAvailable() && P != null && P.length > 0 && S != null && c > 0 && c <= 0x100000 && dkLen > 0 && dkLen <= 0x100000) {
+            byte[] dk = NativeCrypto.nativePbkdf2(NativeCrypto.PBKDF2_HMAC_SHA1, P, S, c, dkLen);
+            if (dk != null) return dk;
+        }
+        return hmacSha1Java(P, S, c, dkLen);
+    }
+
+    static byte[] hmacSha1Java(byte[] P, byte[] S, int c, int dkLen) {
         return pbkdf2("HmacSHA1", P, S, c, dkLen);
     }
 
     public static byte[] HmacSHA256(byte[] P, byte[] S, int c, int dkLen) {
+        if (NativeCrypto.isAvailable() && P != null && P.length > 0 && S != null && c > 0 && c <= 0x100000 && dkLen > 0 && dkLen <= 0x100000) {
+            byte[] dk = NativeCrypto.nativePbkdf2(NativeCrypto.PBKDF2_HMAC_SHA256, P, S, c, dkLen);
+            if (dk != null) return dk;
+        }
+        return hmacSha256Java(P, S, c, dkLen);
+    }
+
+    static byte[] hmacSha256Java(byte[] P, byte[] S, int c, int dkLen) {
         return pbkdf2("HmacSHA256", P, S, c, dkLen);
     }
 

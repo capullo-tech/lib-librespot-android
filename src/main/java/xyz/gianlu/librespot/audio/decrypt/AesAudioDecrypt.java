@@ -17,6 +17,7 @@
 package xyz.gianlu.librespot.audio.decrypt;
 
 import org.jetbrains.annotations.NotNull;
+import xyz.gianlu.librespot.crypto.NativeCrypto;
 
 import javax.crypto.Cipher;
 import javax.crypto.NoSuchPaddingException;
@@ -58,13 +59,38 @@ public final class AesAudioDecrypt implements AudioDecrypt {
     private static final ThreadLocal<CipherState> THREAD_CIPHER = ThreadLocal.withInitial(CipherState::new);
 
     private final SecretKeySpec secretKeySpec;
+    @SuppressWarnings("FieldCanBeLocal")
+    private final ByteBuffer nativeKeyBuf;
+    private final long nativeKeyAddr;
+    private final boolean useNative;
     private final AtomicInteger decryptCount = new AtomicInteger(0);
     private final AtomicLong decryptTotalTime = new AtomicLong(0);
 
     public AesAudioDecrypt(byte[] key) {
+        this(key, NativeCrypto.hasHardwareAes());
+    }
+
+    public AesAudioDecrypt(byte[] key, boolean preferNative) {
+        if (preferNative && NativeCrypto.isAvailable() && key != null && key.length == 16) {
+            ByteBuffer kb = ByteBuffer.allocateDirect(NativeCrypto.AES128_KEY_BYTES);
+            long addr = NativeCrypto.nativeDirectAddress(kb, NativeCrypto.AES128_KEY_BYTES);
+            if (addr != 0 && NativeCrypto.nativeAesExpandKey(addr, key)) {
+                this.nativeKeyBuf = kb;
+                this.nativeKeyAddr = addr;
+                this.useNative = true;
+                this.secretKeySpec = null;
+                return;
+            }
+        }
+        this.nativeKeyBuf = null;
+        this.nativeKeyAddr = 0;
+        this.useNative = false;
         this.secretKeySpec = new SecretKeySpec(key, "AES");
-        // Fail fast if AES/CTR/NoPadding is unavailable on the runtime.
         THREAD_CIPHER.get();
+    }
+
+    public boolean isUsingNative() {
+        return useNative;
     }
 
     private static long readBigEndianLong(byte[] b, int off) {
@@ -110,6 +136,16 @@ public final class AesAudioDecrypt implements AudioDecrypt {
             throw new IllegalArgumentException("Destination buffer too small: " + dst.length + " < " + src.length);
         }
 
+        if (useNative) {
+            long start = System.nanoTime();
+            if (!NativeCrypto.nativeAesCtrDecryptChunk(nativeKeyAddr, chunkIndex, src, dst, src.length)) {
+                throw new IOException("Native AES-CTR chunk decrypt failed");
+            }
+            decryptTotalTime.addAndGet(System.nanoTime() - start);
+            decryptCount.incrementAndGet();
+            return;
+        }
+
         CipherState state = THREAD_CIPHER.get();
         computeChunkIv(chunkIndex, state.iv);
         try {
@@ -131,6 +167,16 @@ public final class AesAudioDecrypt implements AudioDecrypt {
         if (len <= 0) return;
         if (src.capacity() < len || dst.capacity() < len) {
             throw new IllegalArgumentException("Direct buffer capacity smaller than len: " + len);
+        }
+
+        if (useNative && src.isDirect() && dst.isDirect()) {
+            long start = System.nanoTime();
+            if (!NativeCrypto.nativeAesCtrDecryptDirect(nativeKeyAddr, chunkIndex, src, dst, len)) {
+                throw new IOException("Native AES-CTR direct chunk decrypt failed");
+            }
+            decryptTotalTime.addAndGet(System.nanoTime() - start);
+            decryptCount.incrementAndGet();
+            return;
         }
 
         CipherState state = THREAD_CIPHER.get();

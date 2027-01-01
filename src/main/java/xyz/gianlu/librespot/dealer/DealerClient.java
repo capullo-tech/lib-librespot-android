@@ -33,8 +33,10 @@ import xyz.gianlu.librespot.common.NameThreadFactory;
 import xyz.gianlu.librespot.common.Utils;
 import xyz.gianlu.librespot.core.Session;
 import xyz.gianlu.librespot.core.TokenProvider;
+import xyz.gianlu.librespot.crypto.NativeCrypto;
 
 import java.io.*;
+import java.nio.charset.StandardCharsets;
 import java.util.*;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -97,12 +99,20 @@ public class DealerClient implements Closeable {
         Map<String, String> headers = getHeaders(obj);
         JsonObject payload = obj.getAsJsonObject("payload");
         if ("gzip".equals(headers.get("Transfer-Encoding"))) {
-            byte[] gzip = Utils.fromBase64(payload.get("compressed").getAsString());
-            try (GZIPInputStream in = new GZIPInputStream(new ByteArrayInputStream(gzip)); Reader reader = new InputStreamReader(in)) {
-                payload = JsonParser.parseReader(reader).getAsJsonObject();
-            } catch (IOException ex) {
-                LOGGER.warn("Failed decompressing request! {mid: {}, key: {}}", mid, key, ex);
-                return;
+            String compressed = payload.get("compressed").getAsString();
+            byte[] nativeRaw = NativeCrypto.isAvailable()
+                    ? NativeCrypto.nativeBase64Gunzip(new String[]{compressed})
+                    : null;
+            if (nativeRaw != null) {
+                payload = JsonParser.parseString(new String(nativeRaw, StandardCharsets.UTF_8)).getAsJsonObject();
+            } else {
+                byte[] gzip = Utils.fromBase64(compressed);
+                try (GZIPInputStream in = new GZIPInputStream(new ByteArrayInputStream(gzip)); Reader reader = new InputStreamReader(in)) {
+                    payload = JsonParser.parseReader(reader).getAsJsonObject();
+                } catch (IOException ex) {
+                    LOGGER.warn("Failed decompressing request! {mid: {}, key: {}}", mid, key, ex);
+                    return;
+                }
             }
         }
 
@@ -152,28 +162,36 @@ public class DealerClient implements Closeable {
                 String[] payloadsStr = new String[payloads.size()];
                 for (int i = 0; i < payloads.size(); i++) payloadsStr[i] = payloads.get(i).getAsString();
 
-                InputStream in = BytesArrayList.streamBase64(payloadsStr);
-                if ("gzip".equals(headers.get("Transfer-Encoding"))) {
-                    try {
-                        in = new GZIPInputStream(in);
-                    } catch (IOException ex) {
-                        LOGGER.warn("Failed decompressing message! {uri: {}}", uri, ex);
-                        return;
+                boolean isGzip = "gzip".equals(headers.get("Transfer-Encoding"));
+                byte[] nativeRaw = (isGzip && NativeCrypto.isAvailable())
+                        ? NativeCrypto.nativeBase64Gunzip(payloadsStr)
+                        : null;
+                if (nativeRaw != null) {
+                    decodedPayload = nativeRaw;
+                } else {
+                    InputStream in = BytesArrayList.streamBase64(payloadsStr);
+                    if (isGzip) {
+                        try {
+                            in = new GZIPInputStream(in);
+                        } catch (IOException ex) {
+                            LOGGER.warn("Failed decompressing message! {uri: {}}", uri, ex);
+                            return;
+                        }
                     }
-                }
 
-                try {
-                    ByteArrayOutputStream out = new ByteArrayOutputStream(in.available());
-                    byte[] buffer = new byte[1024];
-                    int read;
-                    while ((read = in.read(buffer)) != -1) out.write(buffer, 0, read);
-                    decodedPayload = out.toByteArray();
-                } catch (IOException ex) {
-                    throw new IllegalStateException(ex);
-                } finally {
                     try {
-                        in.close();
-                    } catch (IOException ignored) {
+                        ByteArrayOutputStream out = new ByteArrayOutputStream(in.available());
+                        byte[] buffer = new byte[1024];
+                        int read;
+                        while ((read = in.read(buffer)) != -1) out.write(buffer, 0, read);
+                        decodedPayload = out.toByteArray();
+                    } catch (IOException ex) {
+                        throw new IllegalStateException(ex);
+                    } finally {
+                        try {
+                            in.close();
+                        } catch (IOException ignored) {
+                        }
                     }
                 }
             }
