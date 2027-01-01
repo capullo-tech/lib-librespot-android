@@ -51,6 +51,43 @@ public final class Utils {
     private static final String JAVA_UTIL_BASE_64 = "java.util.Base64";
     private static final String ANDROID_UTIL_BASE_64 = "android.util.Base64";
 
+    private static final Object JAVA_B64_ENCODER;
+    private static final Object JAVA_B64_ENCODER_NOPAD;
+    private static final Object JAVA_B64_DECODER;
+    private static final Method JAVA_B64_ENCODE_METHOD;
+    private static final Method JAVA_B64_DECODE_METHOD;
+    private static final Method ANDROID_B64_ENCODE_METHOD;
+    private static final Method ANDROID_B64_DECODE_METHOD;
+
+    static {
+        Object enc = null, encNoPad = null, dec = null;
+        Method jEnc = null, jDec = null, aEnc = null, aDec = null;
+        try {
+            Class<?> clazz = Class.forName(JAVA_UTIL_BASE_64);
+            Class<?> encoderClazz = Class.forName("java.util.Base64$Encoder");
+            Class<?> decoderClazz = Class.forName("java.util.Base64$Decoder");
+            enc = clazz.getDeclaredMethod("getEncoder").invoke(null);
+            encNoPad = encoderClazz.getDeclaredMethod("withoutPadding").invoke(enc);
+            dec = clazz.getDeclaredMethod("getDecoder").invoke(null);
+            jEnc = encoderClazz.getDeclaredMethod("encode", byte[].class);
+            jDec = decoderClazz.getDeclaredMethod("decode", byte[].class);
+        } catch (Throwable ignored) {
+            try {
+                Class<?> clazz = Class.forName(ANDROID_UTIL_BASE_64);
+                aEnc = clazz.getDeclaredMethod("encode", byte[].class, int.class);
+                aDec = clazz.getDeclaredMethod("decode", byte[].class, int.class);
+            } catch (Throwable ignored2) {
+            }
+        }
+        JAVA_B64_ENCODER = enc;
+        JAVA_B64_ENCODER_NOPAD = encNoPad;
+        JAVA_B64_DECODER = dec;
+        JAVA_B64_ENCODE_METHOD = jEnc;
+        JAVA_B64_DECODE_METHOD = jDec;
+        ANDROID_B64_ENCODE_METHOD = aEnc;
+        ANDROID_B64_DECODE_METHOD = aDec;
+    }
+
     private Utils() {
     }
 
@@ -318,26 +355,18 @@ public final class Utils {
     public static String toBase64(@NotNull byte[] bytes, boolean padding) {
         byte[] encodedBytes;
         try {
-            Class<?> clazz = Class.forName(JAVA_UTIL_BASE_64);
-            final Method getEncoder = clazz.getDeclaredMethod("getEncoder");
-            Class<?> encoderClazz = Class.forName("java.util.Base64$Encoder");
-            Object encoder = getEncoder.invoke(null);
-            final Method withoutPadding = encoderClazz.getDeclaredMethod("withoutPadding");
-            if (!padding)
-                encoder = withoutPadding.invoke(encoder);
-            final Method encode = encoderClazz.getDeclaredMethod("encode", byte[].class);
-            encodedBytes = (byte[]) encode.invoke(encoder, bytes);
-        } catch (ClassNotFoundException | NoSuchMethodException | IllegalAccessException | InvocationTargetException ignored) {
-            try {
-                Class<?> clazz = Class.forName(ANDROID_UTIL_BASE_64);
-                final Method encode = clazz.getDeclaredMethod("encode", byte[].class, int.class);
+            if (JAVA_B64_ENCODE_METHOD != null) {
+                encodedBytes = (byte[]) JAVA_B64_ENCODE_METHOD.invoke(
+                        padding ? JAVA_B64_ENCODER : JAVA_B64_ENCODER_NOPAD, (Object) bytes);
+            } else if (ANDROID_B64_ENCODE_METHOD != null) {
                 int flags = 2; // Base64.NO_WRAP
-                if (!padding)
-                    flags |= 1; // Base64.NO_PADDING
-                encodedBytes = (byte[]) encode.invoke(null, bytes, flags); // Base64.NO_WRAP | Base64.NO_PADDING
-            } catch (ClassNotFoundException | NoSuchMethodException | IllegalAccessException | InvocationTargetException ignored2) {
+                if (!padding) flags |= 1; // Base64.NO_PADDING
+                encodedBytes = (byte[]) ANDROID_B64_ENCODE_METHOD.invoke(null, bytes, flags);
+            } else {
                 throw new NoClassDefFoundError("Base64 not available");
             }
+        } catch (IllegalAccessException | InvocationTargetException ex) {
+            throw new IllegalStateException("Base64 encode failed", ex);
         }
 
         return new String(encodedBytes, StandardCharsets.UTF_8);
@@ -355,30 +384,21 @@ public final class Utils {
 
     @NotNull
     public static byte[] fromBase64(@NotNull String str) {
-        return fromBase64(str.getBytes());
+        return fromBase64(str.getBytes(StandardCharsets.UTF_8));
     }
 
     @NotNull
     public static byte[] fromBase64(@NotNull byte[] bytes) {
-        byte[] decodedBytes;
         try {
-            Class<?> clazz = Class.forName(JAVA_UTIL_BASE_64);
-            final Method getDecoder = clazz.getDeclaredMethod("getDecoder");
-            final Object decoder = getDecoder.invoke(null);
-            Class<?> decoderClazz = Class.forName("java.util.Base64$Decoder");
-            final Method decode = decoderClazz.getDeclaredMethod("decode", byte[].class);
-            decodedBytes = (byte[]) decode.invoke(decoder, bytes);
-        } catch (ClassNotFoundException | NoSuchMethodException | IllegalAccessException | InvocationTargetException ignored) {
-            try {
-                Class<?> clazz = Class.forName(ANDROID_UTIL_BASE_64);
-                final Method decode = clazz.getDeclaredMethod("decode", byte[].class, int.class);
-                int flags = 0; // android.util.Base64.DEFAULT
-                decodedBytes = (byte[]) decode.invoke(null, bytes, flags);
-            } catch (ClassNotFoundException | NoSuchMethodException | IllegalAccessException | InvocationTargetException ignored2) {
+            if (JAVA_B64_DECODE_METHOD != null) {
+                return (byte[]) JAVA_B64_DECODE_METHOD.invoke(JAVA_B64_DECODER, (Object) bytes);
+            } else if (ANDROID_B64_DECODE_METHOD != null) {
+                return (byte[]) ANDROID_B64_DECODE_METHOD.invoke(null, bytes, 0);
+            } else {
                 throw new NoClassDefFoundError("Base64 not available");
             }
+        } catch (IllegalAccessException | InvocationTargetException ex) {
+            throw new IllegalStateException("Base64 decode failed", ex);
         }
-
-        return decodedBytes;
     }
 }

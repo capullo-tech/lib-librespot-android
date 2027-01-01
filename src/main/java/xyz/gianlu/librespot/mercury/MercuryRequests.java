@@ -17,7 +17,6 @@
 package xyz.gianlu.librespot.mercury;
 
 import org.jetbrains.annotations.NotNull;
-import xyz.gianlu.librespot.json.GenericJson;
 import xyz.gianlu.librespot.json.ResolvedContextWrapper;
 import xyz.gianlu.librespot.json.StationsWrapper;
 
@@ -43,10 +42,5 @@ public final class MercuryRequests {
     @NotNull
     public static JsonMercuryRequest<ResolvedContextWrapper> resolveContext(@NotNull String uri) {
         return new JsonMercuryRequest<>(RawMercuryRequest.get(String.format("hm://context-resolve/v1/%s", uri)), ResolvedContextWrapper.class);
-    }
-
-    @NotNull
-    public static JsonMercuryRequest<GenericJson> requestToken(@NotNull String deviceId, @NotNull String scope) {
-        return new JsonMercuryRequest<>(RawMercuryRequest.get(String.format("hm://keymaster/token/authenticated?scope=%s&client_id=%s&device_id=%s", scope, KEYMASTER_CLIENT_ID, deviceId)), GenericJson.class);
     }
 }

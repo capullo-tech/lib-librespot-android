@@ -1317,7 +1317,7 @@ public final class Session implements Closeable {
         private ConnectionHolder(@NotNull Socket socket) throws IOException {
             this.address = socket.getInetAddress() + ":" + socket.getPort();
             this.socket = socket;
-            this.in = new DataInputStream(socket.getInputStream());
+            this.in = new DataInputStream(new BufferedInputStream(socket.getInputStream(), 16384));
             this.out = new DataOutputStream(socket.getOutputStream());
         }
 

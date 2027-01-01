@@ -159,6 +159,18 @@ Java_xyz_gianlu_librespot_audio_decoders_NativeDecoders_nativeDecode(
     return bytesProduced;
 }
 
+JNIEXPORT jlong JNICALL
+Java_xyz_gianlu_librespot_audio_decoders_NativeDecoders_nativeDecodePacked(
+        JNIEnv* env, jclass, jlong handle, jobject javaDecoder,
+        jbyteArray outPcmBytes, jint maxBytes) {
+    jint bytes = Java_xyz_gianlu_librespot_audio_decoders_NativeDecoders_nativeDecode(
+            env, nullptr, handle, javaDecoder, outPcmBytes, maxBytes);
+    if (bytes <= 0) return static_cast<jlong>(bytes);
+    auto* decoder = fromHandle(handle);
+    uint64_t timeMs = static_cast<uint32_t>(decoder->currentTimeMs());
+    return static_cast<jlong>((timeMs << 32) | static_cast<uint32_t>(bytes));
+}
+
 JNIEXPORT jboolean JNICALL
 Java_xyz_gianlu_librespot_audio_decoders_NativeDecoders_nativeSeek(
         JNIEnv* env, jclass, jlong handle, jobject javaDecoder, jint positionMs) {
@@ -216,6 +228,18 @@ Java_xyz_gianlu_librespot_audio_decoders_NativeDecoders_nativeDecodeToMixer(
         return 0;
     }
     return bytesProduced;
+}
+
+JNIEXPORT jlong JNICALL
+Java_xyz_gianlu_librespot_audio_decoders_NativeDecoders_nativeDecodeToMixerPacked(
+        JNIEnv* env, jclass, jlong decoderHandle, jobject javaDecoder,
+        jlong mixerHandle, jint channelIdx, jint maxBytes) {
+    jint bytes = Java_xyz_gianlu_librespot_audio_decoders_NativeDecoders_nativeDecodeToMixer(
+            env, nullptr, decoderHandle, javaDecoder, mixerHandle, channelIdx, maxBytes);
+    if (bytes <= 0) return static_cast<jlong>(bytes);
+    auto* decoder = fromHandle(decoderHandle);
+    uint64_t timeMs = static_cast<uint32_t>(decoder->currentTimeMs());
+    return static_cast<jlong>((timeMs << 32) | static_cast<uint32_t>(bytes));
 }
 
 // --- NativeMixingLine JNI entrypoints ---

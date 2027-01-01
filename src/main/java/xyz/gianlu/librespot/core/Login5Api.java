@@ -27,6 +27,7 @@ import okhttp3.ResponseBody;
 import org.jetbrains.annotations.NotNull;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import xyz.gianlu.librespot.crypto.NativeCrypto;
 import xyz.gianlu.librespot.mercury.MercuryRequests;
 
 import java.io.IOException;
@@ -59,6 +60,18 @@ public final class Login5Api {
 
     @NotNull
     private static ChallengeSolve solveHashCash(byte[] prefix, int length, byte[] random) throws NoSuchAlgorithmException {
+        if (NativeCrypto.isAvailable() && prefix != null && random != null && random.length >= 8) {
+            byte[] suffix = new byte[16];
+            int iters = NativeCrypto.nativeSolveHashcash(prefix, length, random, suffix);
+            if (iters >= 0) {
+                return new ChallengeSolve(suffix, iters);
+            }
+        }
+        return solveHashCashJava(prefix, length, random);
+    }
+
+    @NotNull
+    static ChallengeSolve solveHashCashJava(byte[] prefix, int length, byte[] random) throws NoSuchAlgorithmException {
         MessageDigest md = MessageDigest.getInstance("SHA1");
 
         byte[] suffix = new byte[16];

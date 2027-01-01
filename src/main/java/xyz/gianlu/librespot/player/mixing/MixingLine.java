@@ -381,6 +381,10 @@ public final class MixingLine extends InputStream {
             return -1;
         }
 
+        public long decodeDirectlyFromPacked(long decoderHandle, @NotNull Object javaDecoder, int maxBytes) {
+            return -1L;
+        }
+
         protected void writeBuffer(byte[] b) {
             writeBuffer(b, 0, b.length);
         }
@@ -410,6 +414,18 @@ public final class MixingLine extends InputStream {
             if (handle == 0) return 0;
             try {
                 return NativeDecoders.nativeDecodeToMixer(decoderHandle, javaDecoder, handle, 0, maxBytes);
+            } finally {
+                releaseNativeHandle();
+            }
+        }
+
+        @Override
+        public long decodeDirectlyFromPacked(long decoderHandle, @NotNull Object javaDecoder, int maxBytes) {
+            if (fout != this) return 0L;
+            long handle = acquireNativeHandle();
+            if (handle == 0) return 0L;
+            try {
+                return NativeDecoders.nativeDecodeToMixerPacked(decoderHandle, javaDecoder, handle, 0, maxBytes);
             } finally {
                 releaseNativeHandle();
             }
@@ -530,6 +546,18 @@ public final class MixingLine extends InputStream {
             if (handle == 0) return 0;
             try {
                 return NativeDecoders.nativeDecodeToMixer(decoderHandle, javaDecoder, handle, 1, maxBytes);
+            } finally {
+                releaseNativeHandle();
+            }
+        }
+
+        @Override
+        public long decodeDirectlyFromPacked(long decoderHandle, @NotNull Object javaDecoder, int maxBytes) {
+            if (sout != this) return 0L;
+            long handle = acquireNativeHandle();
+            if (handle == 0) return 0L;
+            try {
+                return NativeDecoders.nativeDecodeToMixerPacked(decoderHandle, javaDecoder, handle, 1, maxBytes);
             } finally {
                 releaseNativeHandle();
             }
