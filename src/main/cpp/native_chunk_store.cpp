@@ -43,6 +43,13 @@ void NativeChunkStore::release() {
 void NativeChunkStore::shutdown() {
     closed_.store(true, std::memory_order_release);
     std::lock_guard<std::mutex> lk(mu_);
+    // Slabs currently published in chunkSlab_ are owned solely by the store (not by any
+    // in-flight writer), so mark them not-in-use to free their memory immediately below.
+    for (int32_t slabId : chunkSlab_) {
+        if (slabId >= 0 && static_cast<size_t>(slabId) < slabs_.size()) {
+            slabs_[slabId].inUse = false;
+        }
+    }
     std::fill(chunkSlab_.begin(), chunkSlab_.end(), -1);
     std::fill(available_.begin(), available_.end(), 0);
     std::fill(inLru_.begin(), inLru_.end(), 0);
@@ -104,14 +111,8 @@ void NativeChunkStore::recycleSlabLocked(int32_t slabId) {
         slab.capacity = 0;
         return;
     }
-    // Keep up to (maxResidentSlabs_ + 8) recycled slabs warm; free any transient burst slabs.
-    if (maxResidentSlabs_ > 0 &&
-        static_cast<int32_t>(freeSlabs_.size()) >= 8) {
-        delete[] slab.data;
-        slab.data = nullptr;
-        slab.capacity = 0;
-        return;
-    }
+    // Keep backing memory pooled until shutdown() so cached Java DirectByteBuffer views
+    // indexed by slabId remain valid without use-after-free risk.
     freeSlabs_.push_back(slabId);
 }
 
@@ -255,6 +256,25 @@ bool NativeChunkStore::tryMarkRequested(int32_t chunkIndex) {
     }
     requested_[chunkIndex] = 1;
     return true;
+}
+
+uint32_t NativeChunkStore::tryMarkPrefetch(int32_t startChunk, int32_t maxAhead, uint32_t eligibleMask) {
+    if (startChunk < 0 || startChunk >= numChunks_ || maxAhead < 0) return 0;
+    int32_t cappedAhead = std::min<int32_t>(maxAhead, 30);
+    int32_t lastChunk = std::min<int32_t>(numChunks_ - 1, startChunk + cappedAhead);
+    std::lock_guard<std::mutex> lk(mu_);
+    if (closed_.load(std::memory_order_acquire)) return 0;
+
+    uint32_t markedMask = 0;
+    for (int32_t idx = startChunk; idx <= lastChunk; ++idx) {
+        uint32_t bit = 1u << static_cast<uint32_t>(idx - startChunk);
+        if ((eligibleMask & bit) == 0) continue;
+        if (requested_[idx] == 0 && !(available_[idx] != 0 && chunkSlab_[idx] >= 0)) {
+            requested_[idx] = 1;
+            markedMask |= bit;
+        }
+    }
+    return markedMask;
 }
 
 void NativeChunkStore::clearChunkOnError(int32_t chunkIndex) {

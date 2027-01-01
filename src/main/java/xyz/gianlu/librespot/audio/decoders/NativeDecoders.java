@@ -135,9 +135,15 @@ public final class NativeDecoders {
 
     public static native boolean nativeJournalCreateIfNeeded(long handle, String streamId);
 
+    public static native int nativeJournalCreateOrGetSlot(long handle, String streamId);
+
     public static native int nativeJournalHasChunk(long handle, String streamId, int chunkIndex);
 
+    public static native int nativeJournalHasChunkAtSlot(long handle, int slot, int chunkIndex);
+
     public static native boolean nativeJournalSetChunk(long handle, String streamId, int chunkIndex, boolean val);
+
+    public static native boolean nativeJournalSetChunkAtSlot(long handle, int slot, int chunkIndex, boolean val);
 
     public static native String nativeJournalGetHeaderHex(long handle, String streamId, int headerId);
 
@@ -196,6 +202,8 @@ public final class NativeDecoders {
     public static native boolean nativeChunkStoreIsAvailable(long handle, int chunkIndex);
 
     public static native boolean nativeChunkStoreTryMarkRequested(long handle, int chunkIndex);
+
+    public static native int nativeChunkStoreTryMarkPrefetch(long handle, int startChunk, int maxAhead, int eligibleMask);
 
     public static native void nativeChunkStoreClearOnError(long handle, int chunkIndex);
 

@@ -46,7 +46,16 @@ class CacheJournal implements Closeable {
     static final int MAX_ID_LENGTH = 40;
     private static final int MAX_HEADERS = 8;
     static final int JOURNAL_ENTRY_SIZE = MAX_ID_LENGTH + MAX_CHUNKS_SIZE + (1 + MAX_HEADER_LENGTH) * MAX_HEADERS;
-    private static final byte[] ZERO_ARRAY = new byte[JOURNAL_ENTRY_SIZE];
+    private static volatile byte[] zeroArray;
+
+    private static byte[] getZeroArray() {
+        byte[] arr = zeroArray;
+        if (arr == null) {
+            arr = new byte[JOURNAL_ENTRY_SIZE];
+            zeroArray = arr;
+        }
+        return arr;
+    }
 
     // Native mmap backend state (lock-free active-call refcount for safe concurrent close)
     private static final int CLOSED_BIT = Integer.MIN_VALUE;
@@ -81,7 +90,7 @@ class CacheJournal implements Closeable {
         }
 
         this.useNative = false;
-        this.io = new RandomAccessFile(file, "rwd");
+        this.io = new RandomAccessFile(file, "rw");
         this.entries = Collections.synchronizedMap(new HashMap<>(1024));
     }
 
@@ -156,6 +165,21 @@ class CacheJournal implements Closeable {
         }
     }
 
+    boolean hasChunkAtSlot(int slot, @NotNull String streamId, int index) throws IOException {
+        if (index < 0 || index >= MAX_CHUNKS) throw new IllegalArgumentException();
+
+        if (useNative && slot >= 0) {
+            long handle = acquireNativeHandle();
+            try {
+                int res = NativeDecoders.nativeJournalHasChunkAtSlot(handle, slot, index);
+                if (res >= 0) return res == 1;
+            } finally {
+                releaseNativeHandle();
+            }
+        }
+        return hasChunk(streamId, index);
+    }
+
     void setChunk(@NotNull String streamId, int index, boolean val) throws IOException {
         if (index < 0 || index >= MAX_CHUNKS) throw new IllegalArgumentException();
 
@@ -177,6 +201,22 @@ class CacheJournal implements Closeable {
         synchronized (io) {
             entry.setChunk(index, val);
         }
+    }
+
+    void setChunkAtSlot(int slot, @NotNull String streamId, int index, boolean val) throws IOException {
+        if (index < 0 || index >= MAX_CHUNKS) throw new IllegalArgumentException();
+
+        if (useNative && slot >= 0) {
+            long handle = acquireNativeHandle();
+            try {
+                if (NativeDecoders.nativeJournalSetChunkAtSlot(handle, slot, index, val)) {
+                    return;
+                }
+            } finally {
+                releaseNativeHandle();
+            }
+        }
+        setChunk(streamId, index, val);
     }
 
     @NotNull
@@ -354,6 +394,26 @@ class CacheJournal implements Closeable {
         }
     }
 
+    int createOrGetSlot(@NotNull String id) throws IOException {
+        if (id.length() > MAX_ID_LENGTH) throw new IllegalArgumentException();
+
+        if (useNative) {
+            long handle = acquireNativeHandle();
+            try {
+                int slot = NativeDecoders.nativeJournalCreateOrGetSlot(handle, id);
+                if (slot < 0) {
+                    throw new IOException("Failed creating journal entry for " + id);
+                }
+                return slot;
+            } finally {
+                releaseNativeHandle();
+            }
+        }
+
+        createIfNeeded(id);
+        return -1;
+    }
+
     void createIfNeeded(@NotNull String id) throws IOException {
         if (id.length() > MAX_ID_LENGTH) throw new IllegalArgumentException();
 
@@ -441,7 +501,7 @@ class CacheJournal implements Closeable {
         void writeId() throws IOException {
             io.seek(offset);
             io.write(id.getBytes(StandardCharsets.US_ASCII));
-            io.write(ZERO_ARRAY, 0, JOURNAL_ENTRY_SIZE - id.length());
+            io.write(getZeroArray(), 0, JOURNAL_ENTRY_SIZE - id.length());
         }
 
         void remove() throws IOException {
@@ -475,7 +535,11 @@ class CacheJournal implements Closeable {
 
             io.seek(offset + MAX_ID_LENGTH + MAX_CHUNKS_SIZE + (long) index * (MAX_HEADER_LENGTH + 1));
             io.write(id);
-            io.write(value.getBytes(StandardCharsets.US_ASCII));
+            byte[] valBytes = value.getBytes(StandardCharsets.US_ASCII);
+            io.write(valBytes);
+            if (valBytes.length < MAX_HEADER_LENGTH) {
+                io.write(0);
+            }
         }
 
         @NotNull

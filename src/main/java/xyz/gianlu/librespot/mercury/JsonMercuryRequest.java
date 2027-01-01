@@ -25,26 +25,27 @@ import xyz.gianlu.librespot.json.JsonWrapper;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.Reader;
-import java.lang.reflect.InvocationTargetException;
+import java.nio.charset.StandardCharsets;
+import java.util.function.Function;
 
 /**
  * @author Gianlu
  */
 public class JsonMercuryRequest<W extends JsonWrapper> {
     final RawMercuryRequest request;
-    private final Class<W> wrapperClass;
+    private final Function<JsonObject, W> factory;
 
-    JsonMercuryRequest(@NotNull RawMercuryRequest request, @NotNull Class<W> wrapperClass) {
+    JsonMercuryRequest(@NotNull RawMercuryRequest request, @NotNull Function<JsonObject, W> factory) {
         this.request = request;
-        this.wrapperClass = wrapperClass;
+        this.factory = factory;
     }
 
     @NotNull
     public W instantiate(@NotNull MercuryClient.Response resp) {
-        try (Reader reader = new InputStreamReader(resp.payload.stream())) {
+        try (Reader reader = new InputStreamReader(resp.payload.stream(), StandardCharsets.UTF_8)) {
             JsonElement elm = JsonParser.parseReader(reader);
-            return wrapperClass.getConstructor(JsonObject.class).newInstance(elm.getAsJsonObject());
-        } catch (InstantiationException | IllegalAccessException | InvocationTargetException | NoSuchMethodException | IOException ex) {
+            return factory.apply(elm.getAsJsonObject());
+        } catch (IOException ex) {
             throw new IllegalArgumentException(ex);
         }
     }

@@ -39,12 +39,15 @@ public class CipherPair {
     private final ByteBuffer nativeState;
     private final Shannon sendCipher;
     private final Shannon recvCipher;
-    private final AtomicInteger sendNonce;
-    private final AtomicInteger recvNonce;
+    private int sendNonce;
+    private int recvNonce;
 
     private byte[] sendFrameBuf;
     private final byte[] recvHeaderBuf = new byte[3];
     private final byte[] recvMacBuf = new byte[4];
+    private final byte[] sendNonceBuf = new byte[4];
+    private final byte[] recvNonceBuf = new byte[4];
+    private final byte[] expectedMacBuf = new byte[4];
 
     public CipherPair(byte[] sendKey, byte[] recvKey) {
         this(sendKey, recvKey, NativeDecoders.isAvailable());
@@ -54,8 +57,8 @@ public class CipherPair {
      * Package-private constructor allowing parity tests/benchmarks to force pure-Java or native mode.
      */
     CipherPair(byte[] sendKey, byte[] recvKey, boolean useNative) {
-        sendNonce = new AtomicInteger(0);
-        recvNonce = new AtomicInteger(0);
+        sendNonce = 0;
+        recvNonce = 0;
 
         if (useNative && NativeDecoders.isAvailable()) {
             nativeState = ByteBuffer.allocateDirect(NativeDecoders.SHANNON_STATE_STRIDE * 2);
@@ -70,8 +73,15 @@ public class CipherPair {
             sendCipher.key(sendKey);
             recvCipher = new Shannon(false);
             recvCipher.key(recvKey);
-            sendFrameBuf = null;
+            sendFrameBuf = new byte[INITIAL_SEND_BUF_SIZE];
         }
+    }
+
+    private static void writeIntBe(byte[] dst, int value) {
+        dst[0] = (byte) (value >>> 24);
+        dst[1] = (byte) (value >>> 16);
+        dst[2] = (byte) (value >>> 8);
+        dst[3] = (byte) value;
     }
 
     boolean isNative() {
@@ -87,7 +97,7 @@ public class CipherPair {
                     sendFrameBuf = new byte[Math.max(frameLen, sendFrameBuf.length * 2)];
                 }
                 if (!NativeDecoders.nativeCipherPairEncryptPacket(
-                        nativeState, sendNonce.getAndIncrement(), cmd, payload, payloadLen, sendFrameBuf)) {
+                        nativeState, sendNonce++, cmd, payload, payloadLen, sendFrameBuf)) {
                     throw new IOException("Native Shannon packet encryption failed");
                 }
                 out.write(sendFrameBuf, 0, frameLen);
@@ -97,21 +107,27 @@ public class CipherPair {
         }
 
         synchronized (sendLock) {
-            sendCipher.nonce(Utils.toByteArray(sendNonce.getAndIncrement()));
+            writeIntBe(sendNonceBuf, sendNonce++);
+            sendCipher.nonce(sendNonceBuf);
 
-            ByteBuffer buffer = ByteBuffer.allocate(1 + 2 + payload.length);
-            buffer.put(cmd)
-                    .putShort((short) payload.length)
-                    .put(payload);
+            int payloadLen = payload.length;
+            int bodyLen = 3 + payloadLen;
+            int frameLen = bodyLen + 4;
+            if (sendFrameBuf.length < frameLen) {
+                sendFrameBuf = new byte[Math.max(frameLen, sendFrameBuf.length * 2)];
+            }
+            sendFrameBuf[0] = cmd;
+            sendFrameBuf[1] = (byte) (payloadLen >>> 8);
+            sendFrameBuf[2] = (byte) payloadLen;
+            if (payloadLen > 0) {
+                System.arraycopy(payload, 0, sendFrameBuf, 3, payloadLen);
+            }
 
-            byte[] bytes = buffer.array();
-            sendCipher.encrypt(bytes);
+            sendCipher.encrypt(sendFrameBuf, bodyLen);
+            sendCipher.finish(expectedMacBuf);
+            System.arraycopy(expectedMacBuf, 0, sendFrameBuf, bodyLen, 4);
 
-            byte[] mac = new byte[4];
-            sendCipher.finish(mac);
-
-            out.write(bytes);
-            out.write(mac);
+            out.write(sendFrameBuf, 0, frameLen);
             out.flush();
         }
     }
@@ -122,7 +138,7 @@ public class CipherPair {
             synchronized (recvLock) {
                 in.readFully(recvHeaderBuf, 0, 3);
                 int hdr = NativeDecoders.nativeCipherPairDecryptHeader(
-                        nativeState, recvNonce.getAndIncrement(), recvHeaderBuf);
+                        nativeState, recvNonce++, recvHeaderBuf);
                 if (hdr < 0) {
                     throw new IOException("Native Shannon header decryption failed");
                 }
@@ -146,25 +162,24 @@ public class CipherPair {
         }
 
         synchronized (recvLock) {
-            recvCipher.nonce(Utils.toByteArray(recvNonce.getAndIncrement()));
+            writeIntBe(recvNonceBuf, recvNonce++);
+            recvCipher.nonce(recvNonceBuf);
 
-            byte[] headerBytes = new byte[3];
-            in.readFully(headerBytes);
-            recvCipher.decrypt(headerBytes);
+            in.readFully(recvHeaderBuf, 0, 3);
+            recvCipher.decrypt(recvHeaderBuf, 3);
 
-            byte cmd = headerBytes[0];
-            short payloadLength = (short) ((headerBytes[1] << 8) | (headerBytes[2] & 0xFF));
+            byte cmd = recvHeaderBuf[0];
+            int payloadLength = ((recvHeaderBuf[1] & 0xFF) << 8) | (recvHeaderBuf[2] & 0xFF);
 
             byte[] payloadBytes = new byte[payloadLength];
-            in.readFully(payloadBytes);
-            recvCipher.decrypt(payloadBytes);
+            if (payloadLength > 0) {
+                in.readFully(payloadBytes);
+                recvCipher.decrypt(payloadBytes, payloadLength);
+            }
 
-            byte[] mac = new byte[4];
-            in.readFully(mac);
-
-            byte[] expectedMac = new byte[4];
-            recvCipher.finish(expectedMac);
-            if (!Arrays.equals(mac, expectedMac)) throw new GeneralSecurityException("MACs don't match!");
+            in.readFully(recvMacBuf, 0, 4);
+            recvCipher.finish(expectedMacBuf);
+            if (!Arrays.equals(recvMacBuf, expectedMacBuf)) throw new GeneralSecurityException("MACs don't match!");
 
             return new Packet(cmd, payloadBytes);
         }

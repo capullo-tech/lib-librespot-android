@@ -41,6 +41,7 @@ import static xyz.gianlu.librespot.dealer.ApiClient.protoBody;
  */
 public final class Login5Api {
     private static final Logger LOGGER = LoggerFactory.getLogger(Login5Api.class);
+    private static final String USER_AGENT = "Spotify/127700358 Linux/0 (librespot-android/" + xyz.gianlu.librespot.Version.versionNumber() + ")";
     private final Session session;
 
     public Login5Api(@NotNull Session session) {
@@ -53,9 +54,9 @@ public final class Login5Api {
     }
 
     private static void incrementCtr(byte[] ctr, int index) {
-        ctr[index]++;
-        if (ctr[index] == 0 && index != 0)
-            incrementCtr(ctr, index - 1);
+        for (int i = index; i >= 0; i--) {
+            if (++ctr[i] != 0) break;
+        }
     }
 
     @NotNull
@@ -79,12 +80,17 @@ public final class Login5Api {
 
         assert length == 10;
 
+        byte[] digest = new byte[20];
         int iters = 0;
         while (true) {
             md.reset();
             md.update(prefix);
             md.update(suffix);
-            byte[] digest = md.digest();
+            try {
+                md.digest(digest, 0, digest.length);
+            } catch (java.security.DigestException ex) {
+                throw new IllegalStateException(ex);
+            }
             if (checkTenTrailingBits(digest))
                 return new ChallengeSolve(suffix, iters);
 
@@ -96,7 +102,8 @@ public final class Login5Api {
 
     @NotNull
     private static Login5.LoginRequest.Builder solveChallenge(@NotNull Login5.LoginResponse resp) throws NoSuchAlgorithmException {
-        byte[] loginContext = resp.getLoginContext().toByteArray();
+        ByteString loginContextBs = resp.getLoginContext();
+        byte[] loginContext = loginContextBs.toByteArray();
 
         Hashcash.HashcashChallenge hashcash = resp.getChallenges().getChallenges(0).getHashcash();
 
@@ -110,7 +117,7 @@ public final class Login5Api {
         long durationNano = System.nanoTime() - start;
 
         return Login5.LoginRequest.newBuilder()
-                .setLoginContext(ByteString.copyFrom(loginContext))
+                .setLoginContext(loginContextBs)
                 .setChallengeSolutions(Login5.ChallengeSolutions.newBuilder()
                         .addSolutions(Login5.ChallengeSolution.newBuilder()
                                 .setHashcash(Hashcash.HashcashSolution.newBuilder()
@@ -127,7 +134,7 @@ public final class Login5Api {
         Request.Builder req = new Request.Builder()
                 .method("POST", protoBody(msg))
                 .header("Accept", "application/x-protobuf")
-                .header("User-Agent", "Spotify/127700358 Linux/0 (librespot-android/" + xyz.gianlu.librespot.Version.versionNumber() + ")")
+                .header("User-Agent", USER_AGENT)
                 .header("Content-Encoding", "")
                 .url("https://login5.spotify.com/v3/login");
 
@@ -140,7 +147,7 @@ public final class Login5Api {
         try (Response resp = session.client().newCall(req.build()).execute()) {
             ResponseBody body = resp.body();
             if (body == null) throw new IOException("No body");
-            return Login5.LoginResponse.parseFrom(body.bytes());
+            return Login5.LoginResponse.parseFrom(body.byteStream());
         }
     }
 

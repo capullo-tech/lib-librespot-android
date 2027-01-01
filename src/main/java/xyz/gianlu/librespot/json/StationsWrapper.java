@@ -27,6 +27,8 @@ import java.util.List;
  * @author devgianlu
  */
 public final class StationsWrapper extends JsonWrapper {
+    private List<ContextTrackOuterClass.ContextTrack> cachedTracks;
+
     public StationsWrapper(@NotNull JsonObject obj) {
         super(obj);
     }
@@ -38,6 +40,11 @@ public final class StationsWrapper extends JsonWrapper {
 
     @NotNull
     public List<ContextTrackOuterClass.ContextTrack> tracks() {
-        return ProtoUtils.jsonToContextTracks(obj.getAsJsonArray("tracks"));
+        List<ContextTrackOuterClass.ContextTrack> t = cachedTracks;
+        if (t == null) {
+            t = ProtoUtils.jsonToContextTracks(obj.getAsJsonArray("tracks"));
+            cachedTracks = t;
+        }
+        return t;
     }
 }

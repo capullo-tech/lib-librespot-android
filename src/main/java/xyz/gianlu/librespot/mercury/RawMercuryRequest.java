@@ -26,6 +26,7 @@ import xyz.gianlu.librespot.common.BytesArrayList;
  * @author Gianlu
  */
 public class RawMercuryRequest {
+    private static final byte[][] EMPTY_PAYLOAD = new byte[0][];
     final Mercury.Header header;
     final byte[][] payload;
 
@@ -36,27 +37,27 @@ public class RawMercuryRequest {
 
     @NotNull
     public static RawMercuryRequest sub(@NotNull String uri) {
-        return RawMercuryRequest.newBuilder().setUri(uri).setMethod("SUB").build();
+        return new RawMercuryRequest(Mercury.Header.newBuilder().setUri(uri).setMethod("SUB").build(), EMPTY_PAYLOAD);
     }
 
     @NotNull
     public static RawMercuryRequest unsub(@NotNull String uri) {
-        return RawMercuryRequest.newBuilder().setUri(uri).setMethod("UNSUB").build();
+        return new RawMercuryRequest(Mercury.Header.newBuilder().setUri(uri).setMethod("UNSUB").build(), EMPTY_PAYLOAD);
     }
 
     @NotNull
     public static RawMercuryRequest get(@NotNull String uri) {
-        return RawMercuryRequest.newBuilder().setUri(uri).setMethod("GET").build();
+        return new RawMercuryRequest(Mercury.Header.newBuilder().setUri(uri).setMethod("GET").build(), EMPTY_PAYLOAD);
     }
 
     @NotNull
     public static RawMercuryRequest send(String uri, byte[] part) {
-        return RawMercuryRequest.newBuilder().setUri(uri).setMethod("SEND").addPayloadPart(part).build();
+        return new RawMercuryRequest(Mercury.Header.newBuilder().setUri(uri).setMethod("SEND").build(), new byte[][]{part});
     }
 
     @NotNull
     public static RawMercuryRequest post(String uri, byte[] part) {
-        return RawMercuryRequest.newBuilder().setUri(uri).setMethod("POST").addPayloadPart(part).build();
+        return new RawMercuryRequest(Mercury.Header.newBuilder().setUri(uri).setMethod("POST").build(), new byte[][]{part});
     }
 
     @NotNull
@@ -66,11 +67,10 @@ public class RawMercuryRequest {
 
     public static class Builder {
         private final Mercury.Header.Builder header;
-        private final BytesArrayList payload;
+        private BytesArrayList payload;
 
         private Builder() {
             header = Mercury.Header.newBuilder();
-            payload = new BytesArrayList();
         }
 
         public Builder setUri(@NotNull String uri) {
@@ -98,6 +98,7 @@ public class RawMercuryRequest {
         }
 
         public Builder addPayloadPart(@NotNull byte[] part) {
+            if (this.payload == null) this.payload = new BytesArrayList();
             this.payload.add(part);
             return this;
         }
@@ -108,7 +109,7 @@ public class RawMercuryRequest {
 
         @NotNull
         public RawMercuryRequest build() {
-            return new RawMercuryRequest(header.build(), payload.toArray());
+            return new RawMercuryRequest(header.build(), payload == null ? EMPTY_PAYLOAD : payload.toArray());
         }
     }
 }

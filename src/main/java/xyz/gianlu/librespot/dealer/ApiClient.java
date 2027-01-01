@@ -48,9 +48,13 @@ import java.util.List;
  */
 public final class ApiClient {
     private static final Logger LOGGER = LoggerFactory.getLogger(ApiClient.class);
+    private static final MediaType PROTOBUF_MEDIA_TYPE = MediaType.get("application/x-protobuf");
+    private static final String USER_AGENT = "Spotify/127700358 Linux/0 (librespot-android/" + Version.versionNumber() + ")";
+    private static final int PROTO_SCRATCH_SIZE = 8192;
+    private static final ThreadLocal<byte[]> PROTO_SCRATCH = ThreadLocal.withInitial(() -> new byte[PROTO_SCRATCH_SIZE]);
     private final Session session;
     private final String baseUrl;
-    private String clientToken = null;
+    private volatile String clientToken = null;
 
     public ApiClient(@NotNull Session session) {
         this.session = session;
@@ -59,15 +63,31 @@ public final class ApiClient {
 
     @NotNull
     public static RequestBody protoBody(@NotNull MessageLite msg) {
+        final int size = msg.getSerializedSize();
         return new RequestBody() {
             @Override
             public MediaType contentType() {
-                return MediaType.get("application/x-protobuf");
+                return PROTOBUF_MEDIA_TYPE;
+            }
+
+            @Override
+            public long contentLength() {
+                return size;
             }
 
             @Override
             public void writeTo(@NotNull BufferedSink sink) throws IOException {
-                sink.write(msg.toByteArray());
+                if (size == 0) return;
+                if (size <= PROTO_SCRATCH_SIZE) {
+                    byte[] scratch = PROTO_SCRATCH.get();
+                    com.google.protobuf.CodedOutputStream cos =
+                            com.google.protobuf.CodedOutputStream.newInstance(scratch, 0, size);
+                    msg.writeTo(cos);
+                    cos.checkNoSpaceLeft();
+                    sink.write(scratch, 0, size);
+                } else {
+                    msg.writeTo(sink.outputStream());
+                }
             }
         };
     }
@@ -84,13 +104,21 @@ public final class ApiClient {
     }
 
     @NotNull
-    public synchronized String getClientToken() throws IOException {
-        if (clientToken == null) {
-            ClientToken.ClientTokenResponse resp = clientToken();
-            clientToken = resp.getGrantedToken().getToken();
-            LOGGER.debug("Updated client token: {}", Utils.truncateMiddle(clientToken, 12));
+    public String getClientToken() throws IOException {
+        String token = clientToken;
+        if (token != null) return token;
+        synchronized (this) {
+            token = clientToken;
+            if (token == null) {
+                ClientToken.ClientTokenResponse resp = clientToken();
+                token = resp.getGrantedToken().getToken();
+                clientToken = token;
+                if (LOGGER.isDebugEnabled()) {
+                    LOGGER.debug("Updated client token: {}", Utils.truncateMiddle(token, 12));
+                }
+            }
+            return token;
         }
-        return clientToken;
     }
 
     public void sendAsync(@NotNull String method, @NotNull String suffix, @Nullable Headers headers, @Nullable RequestBody body, @NotNull Callback callback) throws IOException, TokenProvider.TokenException {
@@ -112,18 +140,30 @@ public final class ApiClient {
     @NotNull
     public Response send(@NotNull String method, @NotNull String suffix, @Nullable Headers headers, @Nullable RequestBody body, int tries) throws IOException, TokenProvider.TokenException {
         IOException lastEx;
+        int attempt = 0;
+        Request req = buildRequest(method, suffix, headers, body);
         do {
             try {
-                Response resp = session.client().newCall(buildRequest(method, suffix, headers, body)).execute();
+                Response resp = session.client().newCall(req).execute();
                 if (resp.code() == 503) {
                     lastEx = new StatusCodeException(resp);
-                    continue;
+                    resp.close();
+                } else {
+                    return resp;
                 }
-
-                return resp;
             } catch (IOException ex) {
                 lastEx = ex;
             }
+            if (tries > 1) {
+                long backoffMs = Math.min(2000L, 200L << Math.min(attempt, 3));
+                try {
+                    Thread.sleep(backoffMs);
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                    throw lastEx;
+                }
+            }
+            attempt++;
         } while (tries-- > 1);
 
         throw lastEx;
@@ -135,12 +175,35 @@ public final class ApiClient {
     }
 
     public void putConnectState(@NotNull String connectionId, @NotNull Connect.PutStateRequest proto) throws IOException, TokenProvider.TokenException {
+        putConnectStateWithRetryAfter(connectionId, proto);
+    }
+
+    /**
+     * Sends a {@link Connect.PutStateRequest}.
+     *
+     * @return {@code 0} normally, or a positive backoff delay in milliseconds if the server returned HTTP 429.
+     */
+    public long putConnectStateWithRetryAfter(@NotNull String connectionId, @NotNull Connect.PutStateRequest proto) throws IOException, TokenProvider.TokenException {
         try (Response resp = send("PUT", "/connect-state/v1/devices/" + session.deviceId(), new Headers.Builder()
                 .add("X-Spotify-Connection-Id", connectionId).build(), protoBody(proto), 5 /* We want this to succeed */)) {
-            if (resp.code() == 413)
+            int code = resp.code();
+            if (code == 413) {
                 LOGGER.warn("PUT state payload is too large: {} bytes uncompressed.", proto.getSerializedSize());
-            else if (resp.code() != 200)
-                LOGGER.warn("PUT state returned {}. {headers: {}}", resp.code(), resp.headers());
+            } else if (code == 429) {
+                long retryMs = 2000L;
+                String retryAfter = resp.header("Retry-After");
+                if (retryAfter != null) {
+                    try {
+                        retryMs = Math.max(1000L, Math.min(5000L, Long.parseLong(retryAfter.trim()) * 1000L));
+                    } catch (NumberFormatException ignored) {
+                    }
+                }
+                LOGGER.warn("PUT state returned 429; backing off {}ms.", retryMs);
+                return retryMs;
+            } else if (code != 200) {
+                LOGGER.warn("PUT state returned {}. {headers: {}}", code, resp.headers());
+            }
+            return 0L;
         }
     }
 
@@ -213,20 +276,14 @@ public final class ApiClient {
 
     @NotNull
     public ExtendedMetadata.BatchedExtensionResponse getExtendedMetadata(@NotNull ExtensionKindOuterClass.ExtensionKind extensionKind, @NotNull SpotifyId spotifyId) throws IOException, TokenProvider.TokenException {
-        try (Response resp = send("POST", "/extended-metadata/v0/extended-metadata", null, protoBody(ExtendedMetadata.BatchedEntityRequest.newBuilder()
+        return getExtendedMetadata(ExtendedMetadata.BatchedEntityRequest.newBuilder()
                 .addEntityRequest(ExtendedMetadata.EntityRequest.newBuilder()
                         .setEntityUri(spotifyId.toSpotifyUri())
                         .addQuery(ExtendedMetadata.ExtensionQuery.newBuilder()
                                 .setExtensionKind(extensionKind)
                                 .build())
                         .build())
-                .build()))) {
-            StatusCodeException.checkStatus(resp);
-
-            ResponseBody body;
-            if ((body = resp.body()) == null) throw new IOException();
-            return ExtendedMetadata.BatchedExtensionResponse.parseFrom(body.byteStream());
-        }
+                .build());
     }
 
     @NotNull
@@ -243,7 +300,7 @@ public final class ApiClient {
 
     @NotNull
     public JsonObject getUserProfile(@NotNull String id, @Nullable Integer playlistLimit, @Nullable Integer artistLimit) throws IOException, TokenProvider.TokenException {
-        StringBuilder url = new StringBuilder();
+        StringBuilder url = new StringBuilder(64 + id.length());
         url.append("/user-profile-view/v3/profile/");
         url.append(id);
 
@@ -307,13 +364,17 @@ public final class ApiClient {
 
     @NotNull
     public StationsWrapper getApolloStation(@NotNull String context, @NotNull List<String> prevTracks, int count, boolean autoplay) throws IOException, TokenProvider.TokenException {
-        StringBuilder prevTracksStr = new StringBuilder();
+        StringBuilder url = new StringBuilder(64 + context.length() + prevTracks.size() * 24);
+        url.append("/radio-apollo/v3/stations/").append(context)
+                .append("?count=").append(count)
+                .append("&prev_tracks=");
         for (int i = 0; i < prevTracks.size(); i++) {
-            if (i != 0) prevTracksStr.append(",");
-            prevTracksStr.append(prevTracks.get(i));
+            if (i != 0) url.append(',');
+            url.append(prevTracks.get(i));
         }
+        url.append("&autoplay=").append(autoplay);
 
-        try (Response resp = send("GET", String.format("/radio-apollo/v3/stations/%s?count=%d&prev_tracks=%s&autoplay=%b", context, count, prevTracksStr, autoplay), null, null)) {
+        try (Response resp = send("GET", url.toString(), null, null)) {
             StatusCodeException.checkStatus(resp);
 
             ResponseBody body;
@@ -349,7 +410,7 @@ public final class ApiClient {
         Request.Builder req = new Request.Builder()
                 .url("https://clienttoken.spotify.com/v1/clienttoken")
                 .header("Accept", "application/x-protobuf")
-                .header("User-Agent", "Spotify/127700358 Linux/0 (librespot-android/" + Version.versionNumber() + ")")
+                .header("User-Agent", USER_AGENT)
                 .header("Content-Encoding", "")
                 .post(protoBody(protoReq));
 

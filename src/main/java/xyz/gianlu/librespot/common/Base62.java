@@ -131,6 +131,165 @@ public final class Base62 {
     }
 
     /**
+     * Zero-copy CharSequence slice decode directly into a byte array (avoids {@code String.getBytes()}).
+     */
+    public byte[] decode(CharSequence encoded, int offset, int len, int outLength) {
+        int estimatedLength = (outLength == -1)
+                ? (int) Math.ceil(LOG_62_OVER_256 * len)
+                : outLength;
+        if (estimatedLength <= 0) {
+            return new byte[0];
+        }
+        if (len <= 26) {
+            return decodeFast160Chars(encoded, offset, len, estimatedLength);
+        }
+        byte[] bytes = new byte[len];
+        for (int i = 0; i < len; i++) {
+            bytes[i] = (byte) encoded.charAt(offset + i);
+        }
+        return decodeGeneral(bytes, estimatedLength);
+    }
+
+    /**
+     * Zero-copy CharSequence slice decode of a 128-bit Spotify ID into two 64-bit longs
+     * ({@code outHiLo[0] = hi, outHiLo[1] = lo}).
+     */
+    public void decode128(CharSequence encoded, int offset, int len, long[] outHiLo) {
+        long w0 = 0L, w1 = 0L, w2 = 0L, w3 = 0L;
+        final byte[] lut = this.lookup;
+        int i = 0;
+        while (i < len) {
+            int chunk = 0;
+            int mult = 1;
+            int end = Math.min(i + 5, len);
+            while (i < end) {
+                int ch = encoded.charAt(offset + i++) & 0xFF;
+                chunk = chunk * TARGET_BASE + (lut[ch] & 0xFF);
+                mult *= TARGET_BASE;
+            }
+            long m = mult;
+            long p0 = w0 * m + chunk;
+            w0 = p0 & 0xFFFFFFFFL;
+            long carry = p0 >>> 32;
+
+            long p1 = w1 * m + carry;
+            w1 = p1 & 0xFFFFFFFFL;
+            carry = p1 >>> 32;
+
+            long p2 = w2 * m + carry;
+            w2 = p2 & 0xFFFFFFFFL;
+            carry = p2 >>> 32;
+
+            w3 = (w3 * m + carry) & 0xFFFFFFFFL;
+        }
+        outHiLo[0] = (w3 << 32) | w2;
+        outHiLo[1] = (w1 << 32) | w0;
+    }
+
+    /**
+     * Encodes a 128-bit value {@code (hi, lo)} directly into {@code dst[dstOffset .. dstOffset + outLen - 1]}.
+     * Zero intermediate allocations.
+     */
+    public void encode128ToChars(long hi, long lo, int outLen, char[] dst, int dstOffset) {
+        long w0 = hi >>> 32;
+        long w1 = hi & 0xFFFFFFFFL;
+        long w2 = lo >>> 32;
+        long w3 = lo & 0xFFFFFFFFL;
+
+        final byte[] alpha = this.alphabet;
+        int pos = dstOffset + outLen - 1;
+
+        while ((w0 | w1 | w2 | w3) != 0L && pos >= dstOffset) {
+            long rem = 0L;
+            if (w0 != 0L) {
+                long v = w0;
+                w0 = v / BASE62_POW5;
+                rem = v - w0 * BASE62_POW5;
+            }
+            if (rem != 0L || w1 != 0L) {
+                long v = (rem << 32) | w1;
+                w1 = v / BASE62_POW5;
+                rem = v - w1 * BASE62_POW5;
+            }
+            if (rem != 0L || w2 != 0L) {
+                long v = (rem << 32) | w2;
+                w2 = v / BASE62_POW5;
+                rem = v - w2 * BASE62_POW5;
+            }
+            long v3 = (rem << 32) | w3;
+            w3 = v3 / BASE62_POW5;
+            int chunk = (int) (v3 - w3 * BASE62_POW5);
+
+            if ((w0 | w1 | w2 | w3) != 0L) {
+                for (int d = 0; d < 5 && pos >= dstOffset; d++) {
+                    int q = chunk / TARGET_BASE;
+                    dst[pos--] = (char) alpha[chunk - q * TARGET_BASE];
+                    chunk = q;
+                }
+            } else {
+                while (chunk != 0 && pos >= dstOffset) {
+                    int q = chunk / TARGET_BASE;
+                    dst[pos--] = (char) alpha[chunk - q * TARGET_BASE];
+                    chunk = q;
+                }
+            }
+        }
+
+        final char zeroChar = (char) alpha[0];
+        while (pos >= dstOffset) {
+            dst[pos--] = zeroChar;
+        }
+    }
+
+    private byte[] decodeFast160Chars(CharSequence encoded, int offset, int len, int estimatedLength) {
+        long w0 = 0L, w1 = 0L, w2 = 0L, w3 = 0L, w4 = 0L;
+        final byte[] lut = this.lookup;
+        int i = 0;
+
+        while (i < len) {
+            int chunk = 0;
+            int mult = 1;
+            int end = Math.min(i + 5, len);
+            while (i < end) {
+                int ch = encoded.charAt(offset + i++) & 0xFF;
+                chunk = chunk * TARGET_BASE + (lut[ch] & 0xFF);
+                mult *= TARGET_BASE;
+            }
+            long m = mult;
+            long p0 = w0 * m + chunk;
+            w0 = p0 & 0xFFFFFFFFL;
+            long carry = p0 >>> 32;
+
+            long p1 = w1 * m + carry;
+            w1 = p1 & 0xFFFFFFFFL;
+            carry = p1 >>> 32;
+
+            long p2 = w2 * m + carry;
+            w2 = p2 & 0xFFFFFFFFL;
+            carry = p2 >>> 32;
+
+            long p3 = w3 * m + carry;
+            w3 = p3 & 0xFFFFFFFFL;
+            carry = p3 >>> 32;
+
+            if (estimatedLength > 16) {
+                w4 = (w4 * m + carry) & 0xFFFFFFFFL;
+            }
+        }
+
+        final byte[] out = new byte[estimatedLength];
+        int pos = estimatedLength - 1;
+        for (int k = 0; k < 4 && pos >= 0; k++) out[pos--] = (byte) (w0 >>> (k * 8));
+        for (int k = 0; k < 4 && pos >= 0; k++) out[pos--] = (byte) (w1 >>> (k * 8));
+        for (int k = 0; k < 4 && pos >= 0; k++) out[pos--] = (byte) (w2 >>> (k * 8));
+        for (int k = 0; k < 4 && pos >= 0; k++) out[pos--] = (byte) (w3 >>> (k * 8));
+        if (estimatedLength > 16) {
+            for (int k = 0; k < 4 && pos >= 0; k++) out[pos--] = (byte) (w4 >>> (k * 8));
+        }
+        return out;
+    }
+
+    /**
      * Fast path for inputs up to 16 bytes (128 bits, e.g., Spotify GIDs).
      * Extracts 5 Base62 digits per iteration using 4 unsigned 32-bit limbs in signed 64-bit longs.
      * Zero intermediate allocations (only the returned output array).

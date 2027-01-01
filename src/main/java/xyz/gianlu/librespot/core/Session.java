@@ -112,6 +112,9 @@ public final class Session implements Closeable {
     private final Inner inner;
     private final ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor(new NameThreadFactory(r -> "session-scheduler-" + r.hashCode()));
     private final AtomicBoolean authLock = new AtomicBoolean(false);
+    private final AtomicBoolean reconnecting = new AtomicBoolean(false);
+    private int reconnectAttempts = 0;
+    private static volatile PublicKey cachedServerPublicKey = null;
     private final OkHttpClient client;
     private final List<CloseListener> closeListeners = Collections.synchronizedList(new ArrayList<>());
     private final List<ReconnectionListener> reconnectionListeners = Collections.synchronizedList(new ArrayList<>());
@@ -202,6 +205,11 @@ public final class Session implements Closeable {
                 return chain.proceed(original);
             }
 
+            long bodyLen = body.contentLength();
+            if (bodyLen >= 0 && bodyLen < 256) {
+                return chain.proceed(original);
+            }
+
             Request compressedRequest = original.newBuilder()
                     .header("Content-Encoding", "gzip")
                     .method(original.method(), new RequestBody() {
@@ -287,17 +295,21 @@ public final class Session implements Closeable {
         acc.dump();
 
         Keyexchange.APResponseMessage apResponseMessage = Keyexchange.APResponseMessage.parseFrom(buffer);
-        byte[] sharedKey = Utils.toByteArray(keys.computeSharedKey(apResponseMessage.getChallenge().getLoginCryptoChallenge().getDiffieHellman().getGs().toByteArray()));
+        byte[] gsBytes = apResponseMessage.getChallenge().getLoginCryptoChallenge().getDiffieHellman().getGs().toByteArray();
+        byte[] sharedKey = Utils.toByteArray(keys.computeSharedKey(gsBytes));
 
 
         // Check gs_signature
-
-        KeyFactory factory = KeyFactory.getInstance("RSA");
-        PublicKey publicKey = factory.generatePublic(new RSAPublicKeySpec(new BigInteger(1, serverKey), BigInteger.valueOf(65537)));
+        PublicKey publicKey = cachedServerPublicKey;
+        if (publicKey == null) {
+            KeyFactory factory = KeyFactory.getInstance("RSA");
+            publicKey = factory.generatePublic(new RSAPublicKeySpec(new BigInteger(1, serverKey), BigInteger.valueOf(65537)));
+            cachedServerPublicKey = publicKey;
+        }
 
         Signature sig = Signature.getInstance("SHA1withRSA");
         sig.initVerify(publicKey);
-        sig.update(apResponseMessage.getChallenge().getLoginCryptoChallenge().getDiffieHellman().getGs().toByteArray());
+        sig.update(gsBytes);
         if (!sig.verify(apResponseMessage.getChallenge().getLoginCryptoChallenge().getDiffieHellman().getGsSignature().toByteArray()))
             throw new GeneralSecurityException("Failed signature check!");
 
@@ -308,16 +320,17 @@ public final class Session implements Closeable {
 
         Mac mac = Mac.getInstance("HmacSHA1");
         mac.init(new SecretKeySpec(sharedKey, "HmacSHA1"));
+        byte[] accArray = acc.array();
         for (int i = 1; i < 6; i++) {
-            mac.update(acc.array());
-            mac.update(new byte[]{(byte) i});
+            mac.update(accArray);
+            mac.update((byte) i);
             data.write(mac.doFinal());
             mac.reset();
         }
 
         byte[] dataArray = data.toByteArray();
         mac.init(new SecretKeySpec(Arrays.copyOfRange(dataArray, 0, 0x14), "HmacSHA1"));
-        mac.update(acc.array());
+        mac.update(accArray);
 
         byte[] challenge = mac.doFinal();
         Keyexchange.ClientResponsePlaintext clientResponsePlaintext = Keyexchange.ClientResponsePlaintext.newBuilder()
@@ -335,28 +348,10 @@ public final class Session implements Closeable {
         conn.out.write(clientResponsePlaintextBytes);
         conn.out.flush();
 
-        try {
-            byte[] scrap = new byte[4];
-            conn.socket.setSoTimeout(300);
-            int read = conn.in.read(scrap);
-            if (read == scrap.length) {
-                length = (scrap[0] << 24) | (scrap[1] << 16) | (scrap[2] << 8) | (scrap[3] & 0xFF);
-                byte[] payload = new byte[length - 4];
-                conn.in.readFully(payload);
-                Keyexchange.APLoginFailed failed = Keyexchange.APResponseMessage.parseFrom(payload).getLoginFailed();
-                throw new SpotifyAuthenticationException(failed);
-            } else if (read > 0) {
-                throw new IllegalStateException("Read unknown data!");
-            }
-        } catch (SocketTimeoutException ignored) {
-        } finally {
-            conn.socket.setSoTimeout(HANDSHAKE_READ_TIMEOUT_MS);
-        }
-
         synchronized (authLock) {
-            // Init Shannon cipher
-            cipherPair = new CipherPair(Arrays.copyOfRange(data.toByteArray(), 0x14, 0x34),
-                    Arrays.copyOfRange(data.toByteArray(), 0x34, 0x54));
+            // Init Shannon cipher (reuse dataArray; no 300ms speculative timeout stall)
+            cipherPair = new CipherPair(Arrays.copyOfRange(dataArray, 0x14, 0x34),
+                    Arrays.copyOfRange(dataArray, 0x34, 0x54));
 
             authLock.set(true);
         }
@@ -528,6 +523,11 @@ public final class Session implements Closeable {
             mercuryClient = null;
         }
 
+        if (conn != null) {
+            closeQuietly(conn.socket);
+            conn = null;
+        }
+
         if (receiver != null) {
             receiver.stop();
             receiver = null;
@@ -535,15 +535,11 @@ public final class Session implements Closeable {
 
         shutdownClient(client);
 
-        if (conn != null) {
-            conn.socket.close();
-            conn = null;
-        }
-
         synchronized (authLock) {
             apWelcome = null;
             cipherPair = null;
             closed = true;
+            authLock.notifyAll();
         }
 
         synchronized (closeListeners) {
@@ -574,8 +570,11 @@ public final class Session implements Closeable {
 
         if (closed) throw new IllegalStateException("Session is closed!");
 
+        // Lock-free fast path in steady state
+        if (!authLock.get() && cipherPair != null) return;
+
         synchronized (authLock) {
-            if (cipherPair == null || authLock.get()) {
+            while (!closed && (cipherPair == null || authLock.get())) {
                 try {
                     authLock.wait();
                 } catch (InterruptedException ex) {
@@ -583,6 +582,7 @@ public final class Session implements Closeable {
                 }
             }
         }
+        if (closed) throw new IllegalStateException("Session is closed!");
     }
 
     public void send(Packet.Type cmd, byte[] payload) throws IOException {
@@ -593,17 +593,30 @@ public final class Session implements Closeable {
 
         if (closed) throw new IllegalStateException("Session is closed!");
 
+        CipherPair cp;
+        ConnectionHolder ch;
+        if (!authLock.get() && (cp = cipherPair) != null && (ch = conn) != null) {
+            cp.sendEncoded(ch.out, cmd.val, payload);
+            return;
+        }
+
         synchronized (authLock) {
-            if (cipherPair == null || authLock.get()) {
+            while (!closed && (cipherPair == null || authLock.get())) {
                 try {
                     authLock.wait();
                 } catch (InterruptedException ex) {
                     return;
                 }
             }
-
-            sendUnchecked(cmd, payload);
+            if (closed) throw new IllegalStateException("Session is closed!");
+            cp = cipherPair;
+            ch = conn;
         }
+
+        if (ch == null || cp == null)
+            throw new IOException("Cannot write to missing connection.");
+
+        cp.sendEncoded(ch.out, cmd.val, payload);
     }
 
     @NotNull
@@ -739,8 +752,19 @@ public final class Session implements Closeable {
         return inner.conf;
     }
 
+    private void scheduleReconnectAsync() {
+        if (closing || closed) return;
+        try {
+            scheduler.execute(this::reconnect);
+        } catch (RejectedExecutionException ex) {
+            LOGGER.info("Scheduler already shutdown, stopping reconnection", ex);
+        }
+    }
+
     private void reconnect() {
-        if (closing)
+        if (closing || closed)
+            return;
+        if (!reconnecting.compareAndSet(false, true))
             return;
 
         synchronized (reconnectionListeners) {
@@ -749,8 +773,9 @@ public final class Session implements Closeable {
 
         try {
             if (conn != null) {
-                receiver.stop();
-                conn.socket.close();
+                closeQuietly(conn.socket);
+                if (receiver != null) receiver.stop();
+                conn = null;
             }
 
             apResolver.refreshPool();
@@ -763,25 +788,36 @@ public final class Session implements Closeable {
                     .setAuthData(apWelcome.getReusableAuthCredentials())
                     .build(), true);
 
+            reconnectAttempts = 0;
+            reconnecting.set(false);
             LOGGER.info("Re-authenticated as {}!", apWelcome.getCanonicalUsername());
 
             synchronized (reconnectionListeners) {
                 reconnectionListeners.forEach(ReconnectionListener::onConnectionEstablished);
             }
         } catch (IOException | GeneralSecurityException | SpotifyAuthenticationException ex) {
-            if (closing)
+            if (closing || closed) {
+                reconnecting.set(false);
                 return;
+            }
 
             if (conn != null) {
-                if (receiver != null) receiver.stop();
                 closeQuietly(conn.socket);
+                if (receiver != null) receiver.stop();
                 conn = null;
             }
 
-            LOGGER.error("Failed reconnecting, retrying in 10 seconds...", ex);
+            // Bounded exponential backoff with jitter (2s, 4s, 8s, ..., capped at 120s) to save Android battery offline.
+            int attempt = reconnectAttempts++;
+            long baseDelaySec = Math.min(120L, 2L << Math.min(attempt, 6));
+            long jitterMs = inner.random.nextInt(1000);
+            long delayMs = baseDelaySec * 1000L + jitterMs;
+            reconnecting.set(false);
+
+            LOGGER.error("Failed reconnecting (attempt {}), retrying in {}ms...", attempt + 1, delayMs, ex);
 
             try {
-                scheduler.schedule(this::reconnect, 10, TimeUnit.SECONDS);
+                scheduledReconnect = scheduler.schedule(this::reconnect, delayMs, TimeUnit.MILLISECONDS);
             } catch (RejectedExecutionException exx) {
                 LOGGER.info("Scheduler already shutdown, stopping reconnection", exx);
             }
@@ -816,7 +852,9 @@ public final class Session implements Closeable {
             userAttributes.put(node.getNodeName(), node.getTextContent());
         }
 
-        LOGGER.trace("Parsed product info: " + userAttributes);
+        if (LOGGER.isTraceEnabled()) {
+            LOGGER.trace("Parsed product info: {}", userAttributes);
+        }
     }
 
     @Nullable
@@ -1317,8 +1355,12 @@ public final class Session implements Closeable {
         private ConnectionHolder(@NotNull Socket socket) throws IOException {
             this.address = socket.getInetAddress() + ":" + socket.getPort();
             this.socket = socket;
+            try {
+                socket.setTcpNoDelay(true);
+            } catch (IOException ignored) {
+            }
             this.in = new DataInputStream(new BufferedInputStream(socket.getInputStream(), 16384));
-            this.out = new DataOutputStream(socket.getOutputStream());
+            this.out = new DataOutputStream(new BufferedOutputStream(socket.getOutputStream(), 8192));
         }
 
         /**
@@ -1500,15 +1542,17 @@ public final class Session implements Closeable {
                 Packet.Type cmd;
                 try {
                     packet = cipherPair.receiveEncoded(conn.in);
-                    cmd = Packet.Type.parse(packet.cmd);
+                    cmd = packet.type();
                     if (cmd == null) {
-                        LOGGER.info("Skipping unknown command {cmd: 0x{}, payload: {}}", Integer.toHexString(packet.cmd), Utils.bytesToHex(packet.payload));
+                        if (LOGGER.isInfoEnabled()) {
+                            LOGGER.info("Skipping unknown command {cmd: 0x{}, payload: {}}", Integer.toHexString(packet.cmd), Utils.bytesToHex(packet.payload));
+                        }
                         continue;
                     }
                 } catch (IOException | GeneralSecurityException ex) {
                     if (running && !closing) {
                         LOGGER.error("Failed reading packet!", ex);
-                        reconnect();
+                        scheduleReconnectAsync();
                     }
 
                     break;
@@ -1551,7 +1595,9 @@ public final class Session implements Closeable {
                         }
                         break;
                     case Unknown_0x10:
-                        LOGGER.debug("Received 0x10: " + Utils.bytesToHex(packet.payload));
+                        if (LOGGER.isDebugEnabled()) {
+                            LOGGER.debug("Received 0x10: {}", Utils.bytesToHex(packet.payload));
+                        }
                         break;
                     case MercurySub:
                     case MercuryUnsub:

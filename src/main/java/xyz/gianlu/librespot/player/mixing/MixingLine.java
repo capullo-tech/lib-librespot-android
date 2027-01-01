@@ -38,7 +38,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 public final class MixingLine extends InputStream {
     private static final Logger LOGGER = LoggerFactory.getLogger(MixingLine.class);
 
-    boolean switchFormat = false;
+    volatile boolean switchFormat = false;
 
     // Native backend state (used when useNative == true)
     // Lock-free active-call refcount: sign bit = closed, low 31 bits = active native calls.
@@ -49,9 +49,15 @@ public final class MixingLine extends InputStream {
     private final Object nativeCloseMonitor = new Object();
     private volatile long nativeHandle = 0;
 
+    // Activity monitor so AudioSink can block cleanly when both channels are disabled
+    private final Object activityLock = new Object();
+    private volatile boolean closed = false;
+    private boolean wakeRequested = false;
+
     // Java fallback state (used when useNative == false)
     private GainAwareCircularBuffer fcb;
     private GainAwareCircularBuffer scb;
+    private byte[] fallbackDirectBuf;
 
     private FirstOutputStream fout;
     private SecondOutputStream sout;
@@ -60,7 +66,7 @@ public final class MixingLine extends InputStream {
     private volatile float fg = 1;
     private volatile float sg = 1;
     private volatile float gg = 1;
-    private OutputAudioFormat format = OutputAudioFormat.DEFAULT_FORMAT;
+    private volatile OutputAudioFormat format = OutputAudioFormat.DEFAULT_FORMAT;
 
     public MixingLine() {
         this(NativeDecoders.isAvailable());
@@ -100,6 +106,33 @@ public final class MixingLine extends InputStream {
         }
     }
 
+    /**
+     * Blocks while both channels are inactive until a channel activates, {@link #wakeReaders()}
+     * is called (e.g. on pause), or {@link #close()} is called.
+     *
+     * @return {@code false} if closed or interrupted, {@code true} otherwise.
+     */
+    boolean awaitActiveOrWake() {
+        synchronized (activityLock) {
+            while (!fe && !se && !closed && !wakeRequested) {
+                try {
+                    activityLock.wait();
+                } catch (InterruptedException ex) {
+                    return false;
+                }
+            }
+            wakeRequested = false;
+            return !closed;
+        }
+    }
+
+    void wakeReaders() {
+        synchronized (activityLock) {
+            wakeRequested = true;
+            activityLock.notifyAll();
+        }
+    }
+
     @Override
     public int read() {
         throw new UnsupportedOperationException();
@@ -129,7 +162,12 @@ public final class MixingLine extends InputStream {
             }
         }
 
-        byte[] tmp = new byte[cap];
+        if (!fe && !se) return 0;
+        byte[] tmp = fallbackDirectBuf;
+        if (tmp == null || tmp.length < cap) {
+            tmp = new byte[cap];
+            fallbackDirectBuf = tmp;
+        }
         int count = read(tmp, 0, cap);
         if (count > 0) {
             directDst.clear();
@@ -244,6 +282,10 @@ public final class MixingLine extends InputStream {
 
     @Override
     public void close() {
+        closed = true;
+        synchronized (activityLock) {
+            activityLock.notifyAll();
+        }
         if (!useNative) return;
 
         int prev;
@@ -467,7 +509,12 @@ public final class MixingLine extends InputStream {
                     }
                 }
             }
-            LOGGER.trace("Toggle first channel: " + enabled);
+            if (enabled) {
+                synchronized (activityLock) {
+                    activityLock.notifyAll();
+                }
+            }
+            LOGGER.trace("Toggle first channel: {}", enabled);
         }
 
         @Override
@@ -599,7 +646,12 @@ public final class MixingLine extends InputStream {
                     }
                 }
             }
-            LOGGER.trace("Toggle second channel: " + enabled);
+            if (enabled) {
+                synchronized (activityLock) {
+                    activityLock.notifyAll();
+                }
+            }
+            LOGGER.trace("Toggle second channel: {}", enabled);
         }
 
         @Override

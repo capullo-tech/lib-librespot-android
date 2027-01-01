@@ -22,9 +22,9 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.Closeable;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 
@@ -39,14 +39,19 @@ public class AsyncProcessor<REQ, RES> implements Closeable {
     private static final Logger LOGGER = LoggerFactory.getLogger(AsyncProcessor.class);
     private final String name;
     private final Function<REQ, RES> processor;
-    private final ExecutorService executor;
+    private final ThreadPoolExecutor executor;
 
     /**
      * @param name      name of async processor - used for thread name and logging
      * @param processor actual processing implementation ran on background thread
      */
     public AsyncProcessor(@NotNull String name, @NotNull Function<REQ, RES> processor) {
-        executor = Executors.newSingleThreadExecutor(new NameThreadFactory(r -> name));
+        executor = new ThreadPoolExecutor(
+                1, 1, 60L, TimeUnit.SECONDS,
+                new LinkedBlockingQueue<>(),
+                new NameThreadFactory(r -> name)
+        );
+        executor.allowCoreThreadTimeOut(true);
         this.name = name;
         this.processor = processor;
         LOGGER.trace("AsyncProcessor{{}} has started", name);
@@ -54,6 +59,16 @@ public class AsyncProcessor<REQ, RES> implements Closeable {
 
     public Future<RES> submit(@NotNull REQ task) {
         return executor.submit(() -> processor.apply(task));
+    }
+
+    public void execute(@NotNull REQ task) {
+        executor.execute(() -> {
+            try {
+                processor.apply(task);
+            } catch (Throwable t) {
+                LOGGER.error("Uncaught exception in AsyncProcessor{{{}}}", name, t);
+            }
+        });
     }
 
     public boolean awaitTermination(long timeout, @NotNull TimeUnit unit) throws InterruptedException {

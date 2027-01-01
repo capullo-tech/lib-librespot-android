@@ -61,6 +61,7 @@ public final class AudioSink implements Runnable, Closeable {
         else setVolume(conf.initialVolume);
 
         thread = new Thread(this, "player-audio-sink");
+        thread.setPriority(Thread.MAX_PRIORITY);
         thread.start();
     }
 
@@ -95,17 +96,21 @@ public final class AudioSink implements Runnable, Closeable {
      * Resumes the sink.
      */
     public void resume() {
-        paused = false;
         synchronized (pauseLock) {
+            paused = false;
             pauseLock.notifyAll();
         }
+        mixing.wakeReaders();
     }
 
     /**
      * Pauses the sink and then releases the underling output if specified by {@param release}.
      */
     public void pause(boolean release) {
-        paused = true;
+        synchronized (pauseLock) {
+            paused = true;
+        }
+        mixing.wakeReaders();
         if (release) output.release();
     }
 
@@ -133,6 +138,10 @@ public final class AudioSink implements Runnable, Closeable {
     @Override
     public void close() {
         closed = true;
+        synchronized (pauseLock) {
+            pauseLock.notifyAll();
+        }
+        mixing.wakeReaders();
         thread.interrupt();
 
         clearOutputs();
@@ -141,9 +150,15 @@ public final class AudioSink implements Runnable, Closeable {
 
     @Override
     public void run() {
+        try {
+            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO);
+        } catch (Throwable ignored) {
+            // Host JVM or restricted environment without Android Process API
+        }
+
         final boolean useDirect = output.supportsDirectBuffer();
-        final ByteBuffer directBuffer = useDirect ? ByteBuffer.allocateDirect(Decoder.BUFFER_SIZE * 2) : null;
-        final byte[] buffer = useDirect ? null : new byte[Decoder.BUFFER_SIZE * 2];
+        final ByteBuffer directBuffer = useDirect ? ByteBuffer.allocateDirect(Decoder.BUFFER_SIZE * 4) : null;
+        final byte[] buffer = useDirect ? null : new byte[Decoder.BUFFER_SIZE * 4];
 
         boolean started = false;
         while (!closed) {
@@ -152,10 +167,12 @@ public final class AudioSink implements Runnable, Closeable {
                 started = false;
 
                 synchronized (pauseLock) {
-                    try {
-                        pauseLock.wait();
-                    } catch (InterruptedException ex) {
-                        break;
+                    while (paused && !closed) {
+                        try {
+                            pauseLock.wait();
+                        } catch (InterruptedException ex) {
+                            break;
+                        }
                     }
                 }
             } else {
@@ -166,16 +183,25 @@ public final class AudioSink implements Runnable, Closeable {
                         mixing.switchFormat = false;
                     }
 
+                    int count;
                     if (useDirect) {
-                        int count = mixing.readDirect(directBuffer, directBuffer.capacity());
+                        count = mixing.readDirect(directBuffer, directBuffer.capacity());
                         if (count > 0) {
                             directBuffer.position(0);
                             directBuffer.limit(count);
                             output.write(directBuffer, 0, count);
                         }
                     } else {
-                        int count = mixing.read(buffer);
+                        count = mixing.read(buffer);
                         if (count > 0) output.write(buffer, 0, count);
+                    }
+
+                    if (count == 0 && !paused && !closed) {
+                        if (!mixing.awaitActiveOrWake()) {
+                            break;
+                        }
+                    } else if (count < 0) {
+                        break;
                     }
                 } catch (IOException | SinkException ex) {
                     if (closed) break;

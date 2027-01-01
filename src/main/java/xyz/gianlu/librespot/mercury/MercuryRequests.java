@@ -31,7 +31,7 @@ public final class MercuryRequests {
 
     @NotNull
     public static JsonMercuryRequest<StationsWrapper> getStationFor(@NotNull String context) {
-        return new JsonMercuryRequest<>(RawMercuryRequest.get("hm://radio-apollo/v3/stations/" + context), StationsWrapper.class);
+        return new JsonMercuryRequest<>(RawMercuryRequest.get("hm://radio-apollo/v3/stations/" + context), StationsWrapper::new);
     }
 
     @NotNull
@@ -41,6 +41,6 @@ public final class MercuryRequests {
 
     @NotNull
     public static JsonMercuryRequest<ResolvedContextWrapper> resolveContext(@NotNull String uri) {
-        return new JsonMercuryRequest<>(RawMercuryRequest.get(String.format("hm://context-resolve/v1/%s", uri)), ResolvedContextWrapper.class);
+        return new JsonMercuryRequest<>(RawMercuryRequest.get("hm://context-resolve/v1/" + uri), ResolvedContextWrapper::new);
     }
 }

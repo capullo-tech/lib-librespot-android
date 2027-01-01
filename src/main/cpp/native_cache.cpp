@@ -266,13 +266,18 @@ int32_t NativeCacheJournal::findSlotLocked(const std::string& streamId) const {
 }
 
 bool NativeCacheJournal::createIfNeeded(const std::string& streamId) {
-    if (streamId.empty() || streamId.size() > kMaxIdLength) return false;
+    return createOrGetSlot(streamId) >= 0;
+}
+
+int32_t NativeCacheJournal::createOrGetSlot(const std::string& streamId) {
+    if (streamId.empty() || streamId.size() > kMaxIdLength) return -1;
 
     std::lock_guard<std::mutex> lk(mu_);
-    if (closed_ || mapBase_ == nullptr) return false;
-    if (index_.find(streamId) != index_.end()) return true;
+    if (closed_ || mapBase_ == nullptr) return -1;
+    auto it = index_.find(streamId);
+    if (it != index_.end()) return it->second;
 
-    if (!ensureFreeSlotLocked()) return false;
+    if (!ensureFreeSlotLocked()) return -1;
 
     int32_t slot = freeSlots_.back();
     freeSlots_.pop_back();
@@ -281,7 +286,7 @@ bool NativeCacheJournal::createIfNeeded(const std::string& streamId) {
     memset(entry, 0, kEntrySize);
     memcpy(entry, streamId.data(), streamId.size());
     index_.emplace(streamId, slot);
-    return true;
+    return slot;
 }
 
 int NativeCacheJournal::hasChunk(const std::string& streamId, int32_t chunkIndex) {
@@ -298,6 +303,18 @@ int NativeCacheJournal::hasChunk(const std::string& streamId, int32_t chunkIndex
     return ((byteVal >> (chunkIndex % 8)) & 1u) != 0 ? 1 : 0;
 }
 
+int NativeCacheJournal::hasChunkAtSlot(int32_t slot, int32_t chunkIndex) {
+    if (slot < 0 || chunkIndex < 0 || static_cast<size_t>(chunkIndex) >= kMaxChunks) return -1;
+
+    std::lock_guard<std::mutex> lk(mu_);
+    if (closed_ || mapBase_ == nullptr || static_cast<size_t>(slot) >= slotCapacity_) return -1;
+
+    const uint8_t* entry = entryPtrLocked(slot);
+    if (entry[0] == 0) return -1;
+    uint8_t byteVal = entry[kMaxIdLength + static_cast<size_t>(chunkIndex / 8)];
+    return ((byteVal >> (chunkIndex % 8)) & 1u) != 0 ? 1 : 0;
+}
+
 bool NativeCacheJournal::setChunk(const std::string& streamId, int32_t chunkIndex, bool value) {
     if (chunkIndex < 0 || static_cast<size_t>(chunkIndex) >= kMaxChunks) return false;
 
@@ -308,6 +325,24 @@ bool NativeCacheJournal::setChunk(const std::string& streamId, int32_t chunkInde
     if (slot < 0) return false;
 
     uint8_t* entry = entryPtrLocked(slot);
+    uint8_t& byteRef = entry[kMaxIdLength + static_cast<size_t>(chunkIndex / 8)];
+    uint8_t mask = static_cast<uint8_t>(1u << (chunkIndex % 8));
+    if (value) {
+        byteRef |= mask;
+    } else {
+        byteRef &= static_cast<uint8_t>(~mask);
+    }
+    return true;
+}
+
+bool NativeCacheJournal::setChunkAtSlot(int32_t slot, int32_t chunkIndex, bool value) {
+    if (slot < 0 || chunkIndex < 0 || static_cast<size_t>(chunkIndex) >= kMaxChunks) return false;
+
+    std::lock_guard<std::mutex> lk(mu_);
+    if (closed_ || mapBase_ == nullptr || static_cast<size_t>(slot) >= slotCapacity_) return false;
+
+    uint8_t* entry = entryPtrLocked(slot);
+    if (entry[0] == 0) return false;
     uint8_t& byteRef = entry[kMaxIdLength + static_cast<size_t>(chunkIndex / 8)];
     uint8_t mask = static_cast<uint8_t>(1u << (chunkIndex % 8));
     if (value) {

@@ -40,6 +40,10 @@ public class BytesArrayList implements Iterable<byte[]> {
         size = buffer.length;
     }
 
+    public static BytesArrayList wrap(byte[][] buffer) {
+        return new BytesArrayList(buffer);
+    }
+
     @NotNull
     public static InputStream streamBase64(@NotNull String[] payloads) {
         byte[][] decoded = new byte[payloads.length][];
@@ -50,7 +54,7 @@ public class BytesArrayList implements Iterable<byte[]> {
     @NotNull
     public static InputStream stream(@NotNull String[] payloads) {
         byte[][] bytes = new byte[payloads.length][];
-        for (int i = 0; i < bytes.length; i++) bytes[i] = payloads[i].getBytes();
+        for (int i = 0; i < bytes.length; i++) bytes[i] = payloads[i].getBytes(java.nio.charset.StandardCharsets.UTF_8);
         return new BytesArrayList(bytes).stream();
     }
 
@@ -102,10 +106,15 @@ public class BytesArrayList implements Iterable<byte[]> {
 
     @NotNull
     public String toHex() {
-        String[] array = new String[size()];
-        byte[][] copy = toArray();
-        for (int i = 0; i < copy.length; i++) array[i] = Utils.bytesToHex(copy[i]);
-        return Arrays.toString(array);
+        if (size == 0) return "[]";
+        StringBuilder sb = new StringBuilder(size * 32);
+        sb.append('[');
+        for (int i = 0; i < size; i++) {
+            if (i > 0) sb.append(", ");
+            sb.append(Utils.bytesToHex(elementData[i]));
+        }
+        sb.append(']');
+        return sb.toString();
     }
 
     @NotNull
@@ -134,7 +143,7 @@ public class BytesArrayList implements Iterable<byte[]> {
                 return 0;
             }
 
-            if (sub >= elementData.length)
+            if (sub >= size)
                 return -1;
 
             int i = 0;
@@ -149,20 +158,20 @@ public class BytesArrayList implements Iterable<byte[]> {
 
                 if (offset >= elementData[sub].length) {
                     offset = 0;
-                    if (++sub >= elementData.length)
+                    if (++sub >= size)
                         return i == 0 ? -1 : i;
                 }
             }
         }
 
         @Override
-        public synchronized int read() {
-            if (sub >= elementData.length)
+        public int read() {
+            if (sub >= size)
                 return -1;
 
-            if (offset >= elementData[sub].length) {
+            while (offset >= elementData[sub].length) {
                 offset = 0;
-                if (++sub >= elementData.length)
+                if (++sub >= size)
                     return -1;
             }
 

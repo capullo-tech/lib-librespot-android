@@ -1,6 +1,6 @@
-# Targeted keep rules for reflective call sites in lib-librespot-android
+# Targeted keep rules for reflective and JNI call sites in lib-librespot-android
 
-# Decoders.initDecoder(...) instantiates decoders via 3-arg constructor
+# Decoders.registerDecoder(format, Class) fallback instantiates custom decoders via 3-arg constructor
 -keepclassmembers class * extends xyz.gianlu.librespot.player.decoders.Decoder {
     public <init>(xyz.gianlu.librespot.player.decoders.SeekableInputStream, float, int);
 }
@@ -19,18 +19,7 @@
     void jniTriggerPrefetch(int);
 }
 
-# JsonMercuryRequest.instantiate(...) instantiates JsonWrapper subclasses via JsonObject constructor
--keepclassmembers class * extends xyz.gianlu.librespot.json.JsonWrapper {
-    public <init>(com.google.gson.JsonObject);
-}
-
-# SpotifyId.fromUri/fromBase62/fromHex reflectively invoke static factory methods on SpotifyId implementations
--keepclassmembers class * implements xyz.gianlu.librespot.metadata.SpotifyId {
-    public static *** from*(java.lang.String);
-}
-
-# Keep fields (for RawMessageInfo reflection) and parser() on reachable protobuf-javalite messages
+# Keep fields (for RawMessageInfo reflection) on reachable protobuf-javalite messages
 -keepclassmembers class * extends com.google.protobuf.GeneratedMessageLite {
     <fields>;
-    public static com.google.protobuf.Parser parser();
 }

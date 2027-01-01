@@ -48,7 +48,9 @@ public final class EventService implements Closeable {
                         .addPayloadPart(body)
                         .build());
 
-                LOGGER.debug("Event sent. {body: {}, result: {}}", EventBuilder.toString(body), resp.statusCode);
+                if (LOGGER.isDebugEnabled()) {
+                    LOGGER.debug("Event sent. {body: {}, result: {}}", EventBuilder.toString(body), resp.statusCode);
+                }
             } catch (IOException ex) {
                 LOGGER.error("Failed sending event: " + eventBuilder, ex);
             }
@@ -91,7 +93,7 @@ public final class EventService implements Closeable {
     }
 
     public static class EventBuilder {
-        private final ByteArrayOutputStream body = new ByteArrayOutputStream(256);
+        private final StringBuilder body = new StringBuilder(256);
 
         public EventBuilder(@NotNull Type type) {
             appendNoDelimiter(type.id);
@@ -100,7 +102,7 @@ public final class EventService implements Closeable {
 
         @NotNull
         static String toString(@NotNull byte[] body) {
-            StringBuilder result = new StringBuilder();
+            StringBuilder result = new StringBuilder(body.length);
             for (byte b : body) {
                 if (b == 0x09) result.append('|');
                 else result.append((char) b);
@@ -110,26 +112,19 @@ public final class EventService implements Closeable {
         }
 
         private void appendNoDelimiter(@Nullable String str) {
-            if (str == null) str = "";
-
-            try {
-                body.write(str.getBytes(StandardCharsets.UTF_8));
-            } catch (IOException ex) {
-                throw new IllegalStateException(ex);
-            }
+            if (str != null) body.append(str);
         }
 
         @NotNull
         public EventBuilder append(char c) {
-            body.write(0x09);
-            body.write(c);
+            body.append('\t').append(c);
             return this;
         }
 
         @NotNull
         public EventBuilder append(@Nullable String str) {
-            body.write(0x09);
-            appendNoDelimiter(str);
+            body.append('\t');
+            if (str != null) body.append(str);
             return this;
         }
 
@@ -140,7 +135,7 @@ public final class EventService implements Closeable {
 
         @NotNull
         byte[] toArray() {
-            return body.toByteArray();
+            return body.toString().getBytes(StandardCharsets.UTF_8);
         }
     }
 }

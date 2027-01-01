@@ -28,7 +28,7 @@ import java.io.OutputStream;
  */
 abstract class NativeDecoderBase extends Decoder {
     private static final Logger LOGGER = LoggerFactory.getLogger(NativeDecoderBase.class);
-    private static final int PCM_BUFFER_BYTES = Decoder.BUFFER_SIZE * 2; // 4096 bytes
+    private static final int PCM_BUFFER_BYTES = Decoder.BUFFER_SIZE * 4; // 8192 bytes (half of NativeRingBuffer 16 KB)
 
     private final Object nativeLock = new Object();
     private final AbsChunkedInputStream chunkedStream;

@@ -28,6 +28,7 @@ public final class RestrictionsManager {
     public static final String REASON_NO_PREV_TRACK = "no_prev_track";
     public static final String REASON_NO_NEXT_TRACK = "no_next_track";
     private final Player.Restrictions.Builder restrictions;
+    private Player.Restrictions cachedProto = null;
 
     public RestrictionsManager(@NotNull AbsSpotifyContext context) {
         restrictions = Player.Restrictions.newBuilder();
@@ -40,7 +41,8 @@ public final class RestrictionsManager {
 
     @NotNull
     public synchronized Player.Restrictions toProto() {
-        return restrictions.build();
+        if (cachedProto == null) cachedProto = restrictions.build();
+        return cachedProto;
     }
 
     public synchronized boolean can(@NotNull Action action) {
@@ -67,6 +69,7 @@ public final class RestrictionsManager {
     }
 
     public synchronized void allow(@NotNull Action action) {
+        cachedProto = null;
         switch (action) {
             case SHUFFLE:
                 restrictions.clearDisallowTogglingShuffleReasons();
@@ -99,6 +102,7 @@ public final class RestrictionsManager {
 
     public synchronized void disallow(@NotNull Action action, @NotNull String reason) {
         allow(action);
+        cachedProto = null;
 
         switch (action) {
             case SHUFFLE:

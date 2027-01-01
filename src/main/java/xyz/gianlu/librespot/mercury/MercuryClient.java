@@ -16,6 +16,8 @@
 
 package xyz.gianlu.librespot.mercury;
 
+import com.google.protobuf.CodedInputStream;
+import com.google.protobuf.CodedOutputStream;
 import com.google.protobuf.InvalidProtocolBufferException;
 import com.spotify.Mercury;
 import com.spotify.Pubsub;
@@ -24,20 +26,18 @@ import org.jetbrains.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import xyz.gianlu.librespot.common.BytesArrayList;
+import xyz.gianlu.librespot.common.NameThreadFactory;
 import xyz.gianlu.librespot.common.Utils;
 import xyz.gianlu.librespot.core.PacketsReceiver;
 import xyz.gianlu.librespot.core.Session;
 import xyz.gianlu.librespot.crypto.Packet;
 import xyz.gianlu.librespot.json.JsonWrapper;
 
-import java.io.ByteArrayOutputStream;
 import java.io.Closeable;
-import java.io.DataOutputStream;
 import java.io.IOException;
-import java.nio.ByteBuffer;
 import java.util.*;
+import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * @author Gianlu
@@ -45,15 +45,24 @@ import java.util.concurrent.atomic.AtomicReference;
 public final class MercuryClient implements PacketsReceiver, Closeable {
     private static final Logger LOGGER = LoggerFactory.getLogger(MercuryClient.class);
     private static final int MERCURY_REQUEST_TIMEOUT = 3000;
+    private static final byte[][] EMPTY_BODY = new byte[0][];
     private final AtomicInteger seqHolder = new AtomicInteger(1);
-    private final Map<Long, Callback> callbacks = Collections.synchronizedMap(new HashMap<>());
+    private final ConcurrentHashMap<Long, Callback> callbacks = new ConcurrentHashMap<>();
     private final Object removeCallbackLock = new Object();
-    private final List<InternalSubListener> subscriptions = Collections.synchronizedList(new ArrayList<>());
+    private final CopyOnWriteArrayList<InternalSubListener> subscriptions = new CopyOnWriteArrayList<>();
     private final Map<Long, BytesArrayList> partials = new HashMap<>();
+    private final ThreadPoolExecutor dispatchExecutor;
     private final Session session;
+    private volatile boolean closing = false;
 
     public MercuryClient(@NotNull Session session) {
         this.session = session;
+        this.dispatchExecutor = new ThreadPoolExecutor(
+                1, 1, 60L, TimeUnit.SECONDS,
+                new LinkedBlockingQueue<>(),
+                new NameThreadFactory(r -> "mercury-dispatch-" + r.hashCode())
+        );
+        this.dispatchExecutor.allowCoreThreadTimeOut(true);
     }
 
     public void subscribe(@NotNull String uri, @NotNull SubListener listener) throws IOException, PubSubException {
@@ -88,11 +97,14 @@ public final class MercuryClient implements PacketsReceiver, Closeable {
         try {
             Response resp = callback.waitResponse();
             if (resp == null)
-                throw new IOException(String.format("Request timeout out, %d passed, yet no response. {seq: %d}", MERCURY_REQUEST_TIMEOUT, seq));
+                throw new IOException("Request timed out after " + MERCURY_REQUEST_TIMEOUT + "ms. {seq: " + seq + "}");
 
             return resp;
         } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
             throw new IOException(ex); // Wrapping to avoid having to dispatch yet another exception down the call stack
+        } finally {
+            callbacks.remove((long) seq, callback);
         }
     }
 
@@ -115,109 +127,215 @@ public final class MercuryClient implements PacketsReceiver, Closeable {
     }
 
     public int send(@NotNull RawMercuryRequest request, @NotNull Callback callback) throws IOException {
-        ByteArrayOutputStream bytesOut = new ByteArrayOutputStream();
-        DataOutputStream out = new DataOutputStream(bytesOut);
+        int seq = seqHolder.getAndIncrement();
 
-        int seq;
-        synchronized (seqHolder) {
-            seq = seqHolder.getAndIncrement();
+        if (LOGGER.isTraceEnabled()) {
+            LOGGER.trace("Send Mercury request, seq: {}, uri: {}, method: {}", seq, request.header.getUri(), request.header.getMethod());
         }
 
-        LOGGER.trace("Send Mercury request, seq: {}, uri: {}, method: {}", seq, request.header.getUri(), request.header.getMethod());
-
-        out.writeShort((short) 4); // Seq length
-        out.writeInt(seq); // Seq
-
-        out.writeByte(1); // Flags
-        out.writeShort(1 + request.payload.length); // Parts count
-
-        byte[] headerBytes = request.header.toByteArray();
-        out.writeShort(headerBytes.length); // Header length
-        out.write(headerBytes); // Header
-
-        for (byte[] part : request.payload) { // Parts
-            out.writeShort(part.length);
-            out.write(part);
+        int headerSize = request.header.getSerializedSize();
+        int totalSize = 2 + 4 + 1 + 2 + 2 + headerSize;
+        for (byte[] part : request.payload) {
+            totalSize += 2 + part.length;
         }
 
-        Packet.Type cmd = Packet.Type.forMethod(request.header.getMethod());
-        session.send(cmd, bytesOut.toByteArray());
+        byte[] frame = new byte[totalSize];
+        int off = 0;
+        // Seq length (4)
+        frame[off++] = 0;
+        frame[off++] = 4;
+        // Seq (4 bytes BE)
+        frame[off++] = (byte) (seq >>> 24);
+        frame[off++] = (byte) (seq >>> 16);
+        frame[off++] = (byte) (seq >>> 8);
+        frame[off++] = (byte) seq;
+        // Flags (1)
+        frame[off++] = 1;
+        // Parts count
+        int partsCount = 1 + request.payload.length;
+        frame[off++] = (byte) (partsCount >>> 8);
+        frame[off++] = (byte) partsCount;
+        // Header length + serialized header directly into frame
+        frame[off++] = (byte) (headerSize >>> 8);
+        frame[off++] = (byte) headerSize;
+        CodedOutputStream cos = CodedOutputStream.newInstance(frame, off, headerSize);
+        request.header.writeTo(cos);
+        off += headerSize;
 
-        callbacks.put((long) seq, callback);
+        for (byte[] part : request.payload) {
+            int pLen = part.length;
+            frame[off++] = (byte) (pLen >>> 8);
+            frame[off++] = (byte) pLen;
+            System.arraycopy(part, 0, frame, off, pLen);
+            off += pLen;
+        }
+
+        Long seqKey = (long) seq;
+        callbacks.put(seqKey, callback);
+        try {
+            Packet.Type cmd = Packet.Type.forMethod(request.header.getMethod());
+            session.send(cmd, frame);
+        } catch (IOException | RuntimeException ex) {
+            callbacks.remove(seqKey, callback);
+            throw ex;
+        }
         return seq;
+    }
+
+    private static int readU16Be(byte[] b, int off) {
+        return ((b[off] & 0xFF) << 8) | (b[off + 1] & 0xFF);
+    }
+
+    private static long readLongBe(byte[] b, int off) {
+        return ((b[off] & 0xFFL) << 56) | ((b[off + 1] & 0xFFL) << 48)
+                | ((b[off + 2] & 0xFFL) << 40) | ((b[off + 3] & 0xFFL) << 32)
+                | ((b[off + 4] & 0xFFL) << 24) | ((b[off + 5] & 0xFFL) << 16)
+                | ((b[off + 6] & 0xFFL) << 8) | (b[off + 7] & 0xFFL);
     }
 
     @Override
     public void dispatch(@NotNull Packet packet) {
-        ByteBuffer payload = ByteBuffer.wrap(packet.payload);
-        int seqLength = payload.getShort();
+        byte[] raw = packet.payload;
+        int off = 0;
+        int seqLength = readU16Be(raw, off);
+        off += 2;
         long seq;
-        if (seqLength == 2) seq = payload.getShort();
-        else if (seqLength == 4) seq = payload.getInt();
-        else if (seqLength == 8) seq = payload.getLong();
-        else throw new IllegalArgumentException("Unknown seq length: " + seqLength);
-
-        byte flags = payload.get();
-        short parts = payload.getShort();
-
-        BytesArrayList partial = partials.get(seq);
-        if (partial == null || flags == 0) {
-            partial = new BytesArrayList();
-            partials.put(seq, partial);
+        if (seqLength == 2) {
+            seq = (short) readU16Be(raw, off);
+            off += 2;
+        } else if (seqLength == 4) {
+            seq = ((raw[off] & 0xFF) << 24) | ((raw[off + 1] & 0xFF) << 16)
+                    | ((raw[off + 2] & 0xFF) << 8) | (raw[off + 3] & 0xFF);
+            off += 4;
+        } else if (seqLength == 8) {
+            seq = readLongBe(raw, off);
+            off += 8;
+        } else {
+            throw new IllegalArgumentException("Unknown seq length: " + seqLength);
         }
 
-        LOGGER.trace("Handling packet, cmd: {}, seq: {}, flags: {}, parts: {}", packet.type(), seq, flags, parts);
+        byte flags = raw[off++];
+        int parts = readU16Be(raw, off);
+        off += 2;
 
-        for (int i = 0; i < parts; i++) {
-            short size = payload.getShort();
-            byte[] buffer = new byte[size];
-            payload.get(buffer);
-            partial.add(buffer);
+        if (LOGGER.isTraceEnabled()) {
+            LOGGER.trace("Handling packet, cmd: {}, seq: {}, flags: {}, parts: {}", packet.type(), seq, flags, parts);
         }
-
-        if (flags != 1) return;
-
-        partials.remove(seq);
 
         Mercury.Header header;
-        try {
-            header = Mercury.Header.parseFrom(partial.get(0));
-        } catch (InvalidProtocolBufferException ex) {
-            LOGGER.error("Couldn't parse header! {bytes: {}}", Utils.bytesToHex(partial.get(0)));
-            return;
+        BytesArrayList bodyPayload;
+
+        // Fast path for the common single-frame packet (flags == 1, no prior partial fragments):
+        // zero partials HashMap ops, zero Long boxing for partials, zero header byte[] copy, zero copyOfRange.
+        if (flags == 1 && (partials.isEmpty() || !partials.containsKey(seq))) {
+            if (parts <= 0) return;
+            int headerLen = readU16Be(raw, off);
+            off += 2;
+            try {
+                header = Mercury.Header.parseFrom(CodedInputStream.newInstance(raw, off, headerLen));
+            } catch (IOException ex) {
+                if (LOGGER.isErrorEnabled()) {
+                    LOGGER.error("Couldn't parse header! {bytes: {}}", Utils.bytesToHex(raw, off, headerLen, false, -1));
+                }
+                return;
+            }
+            off += headerLen;
+
+            int bodyPartsCount = parts - 1;
+            if (bodyPartsCount == 0) {
+                bodyPayload = BytesArrayList.wrap(EMPTY_BODY);
+            } else {
+                byte[][] bodyParts = new byte[bodyPartsCount][];
+                for (int i = 0; i < bodyPartsCount; i++) {
+                    int size = readU16Be(raw, off);
+                    off += 2;
+                    byte[] buf = new byte[size];
+                    System.arraycopy(raw, off, buf, 0, size);
+                    off += size;
+                    bodyParts[i] = buf;
+                }
+                bodyPayload = BytesArrayList.wrap(bodyParts);
+            }
+        } else {
+            Long seqKey = seq;
+            BytesArrayList partial = partials.get(seqKey);
+            if (partial == null || flags == 0) {
+                partial = new BytesArrayList();
+                partials.put(seqKey, partial);
+            }
+
+            for (int i = 0; i < parts; i++) {
+                int size = readU16Be(raw, off);
+                off += 2;
+                byte[] buffer = new byte[size];
+                System.arraycopy(raw, off, buffer, 0, size);
+                off += size;
+                partial.add(buffer);
+            }
+
+            if (flags != 1) return;
+
+            partials.remove(seqKey);
+
+            try {
+                header = Mercury.Header.parseFrom(partial.get(0));
+            } catch (InvalidProtocolBufferException ex) {
+                if (LOGGER.isErrorEnabled()) {
+                    LOGGER.error("Couldn't parse header! {bytes: {}}", Utils.bytesToHex(partial.get(0)));
+                }
+                return;
+            }
+            bodyPayload = partial.copyOfRange(1, partial.size());
         }
 
-        Response resp = new Response(header, partial);
+        Response resp = new Response(header, bodyPayload);
 
         if (packet.is(Packet.Type.MercuryEvent)) {
+            String uri = header.getUri();
             boolean dispatched = false;
-            synchronized (subscriptions) {
-                for (InternalSubListener sub : subscriptions) {
-                    if (sub.matches(header.getUri())) {
-                        sub.dispatch(resp);
-                        dispatched = true;
-                    }
+            for (InternalSubListener sub : subscriptions) {
+                if (sub.matches(uri)) {
+                    dispatched = true;
+                    dispatchOffReceiver(() -> sub.dispatch(resp));
                 }
             }
 
-            if (!dispatched)
-                LOGGER.debug("Couldn't dispatch Mercury event {seq: {}, uri: {}, code: {}, payload: {}}", seq, header.getUri(), header.getStatusCode(), resp.payload.toHex());
+            if (!dispatched && LOGGER.isDebugEnabled())
+                LOGGER.debug("Couldn't dispatch Mercury event {seq: {}, uri: {}, code: {}, payload: {}}", seq, uri, header.getStatusCode(), resp.payload.toHex());
         } else if (packet.is(Packet.Type.MercuryReq) || packet.is(Packet.Type.MercurySub) || packet.is(Packet.Type.MercuryUnsub)) {
             Callback callback = callbacks.remove(seq);
-            if (callback != null)
-                callback.response(resp);
-            else
+            if (callback != null) {
+                if (callback instanceof SyncCallback) {
+                    // O(1) non-blocking CompletableFuture.complete: run inline to avoid extra thread hop latency.
+                    callback.response(resp);
+                } else {
+                    dispatchOffReceiver(() -> callback.response(resp));
+                }
+            } else {
                 LOGGER.warn("Skipped Mercury response, seq: {}, uri: {}, code: {}", seq, header.getUri(), header.getStatusCode());
+            }
 
-            synchronized (removeCallbackLock) {
-                removeCallbackLock.notifyAll();
+            if (closing && callbacks.isEmpty()) {
+                synchronized (removeCallbackLock) {
+                    removeCallbackLock.notifyAll();
+                }
             }
         } else {
             LOGGER.warn("Couldn't handle packet, seq: {}, uri: {}, code: {}", seq, header.getUri(), header.getStatusCode());
         }
     }
 
-    public void interestedIn( @NotNull SubListener listener, @NotNull String uri) {
+    private void dispatchOffReceiver(@NotNull Runnable task) {
+        try {
+            dispatchExecutor.execute(task);
+        } catch (RejectedExecutionException ex) {
+            if (!closing) {
+                LOGGER.warn("Mercury dispatch executor rejected task", ex);
+            }
+        }
+    }
+
+    public void interestedIn(@NotNull SubListener listener, @NotNull String uri) {
         subscriptions.add(new InternalSubListener(uri, listener, false));
     }
 
@@ -227,6 +345,7 @@ public final class MercuryClient implements PacketsReceiver, Closeable {
 
     @Override
     public void close() {
+        closing = true;
         if (!subscriptions.isEmpty()) {
             for (InternalSubListener listener : new ArrayList<>(subscriptions)) {
                 try {
@@ -239,15 +358,23 @@ public final class MercuryClient implements PacketsReceiver, Closeable {
         }
 
         if (!callbacks.isEmpty()) {
+            long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(MERCURY_REQUEST_TIMEOUT + 100);
             synchronized (removeCallbackLock) {
-                try {
-                    removeCallbackLock.wait(MERCURY_REQUEST_TIMEOUT + 100);
-                } catch (InterruptedException ignored) {
+                while (!callbacks.isEmpty()) {
+                    long remMs = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
+                    if (remMs <= 0) break;
+                    try {
+                        removeCallbackLock.wait(remMs);
+                    } catch (InterruptedException ignored) {
+                        break;
+                    }
                 }
             }
         }
 
         callbacks.clear();
+        partials.clear();
+        dispatchExecutor.shutdown();
     }
 
     public interface JsonCallback<W extends JsonWrapper> {
@@ -260,22 +387,20 @@ public final class MercuryClient implements PacketsReceiver, Closeable {
         void response(@NotNull Response response);
     }
 
-    private static class SyncCallback implements Callback {
-        private final AtomicReference<Response> reference = new AtomicReference<>();
+    private static final class SyncCallback implements Callback {
+        private final CompletableFuture<Response> future = new CompletableFuture<>();
 
         @Override
         public void response(@NotNull Response response) {
-            synchronized (reference) {
-                reference.set(response);
-                reference.notifyAll();
-            }
+            future.complete(response);
         }
 
         @Nullable
         Response waitResponse() throws InterruptedException {
-            synchronized (reference) {
-                reference.wait(MERCURY_REQUEST_TIMEOUT);
-                return reference.get();
+            try {
+                return future.get(MERCURY_REQUEST_TIMEOUT, TimeUnit.MILLISECONDS);
+            } catch (TimeoutException | ExecutionException ex) {
+                return null;
             }
         }
     }
@@ -310,7 +435,7 @@ public final class MercuryClient implements PacketsReceiver, Closeable {
         public final int code;
 
         private MercuryException(@NotNull Response response) {
-            super(String.format("status: %d", response.statusCode));
+            super("status: " + response.statusCode);
             this.code = response.statusCode;
         }
     }
@@ -323,7 +448,7 @@ public final class MercuryClient implements PacketsReceiver, Closeable {
         private Response(@NotNull Mercury.Header header, @NotNull BytesArrayList payload) {
             this.uri = header.getUri();
             this.statusCode = header.getStatusCode();
-            this.payload = payload.copyOfRange(1, payload.size());
+            this.payload = payload;
         }
     }
 }

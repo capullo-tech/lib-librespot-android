@@ -321,15 +321,22 @@ public class DecoderBenchmarkTest {
             assertEquals(NativeFlacDecoder.class, d.getClass());
         }
 
-        // 2. Verify Vorbis PCM matches Java JOrbis closely (high SNR)
-        byte[] javaVorbisPcm = decodeAll(ogg, 0, NORMALIZATION_FACTOR, 3000, VorbisDecoder::new);
-        byte[] nativeVorbisPcm = decodeAll(ogg, 0, NORMALIZATION_FACTOR, 3000, NativeVorbisDecoder::new);
-        assertEquals("Vorbis decoded byte length mismatch", javaVorbisPcm.length, nativeVorbisPcm.length);
-        double vorbisSnr = computeSnrDb(javaVorbisPcm, nativeVorbisPcm);
-        Log.i(TAG, String.format(Locale.US, "VERIFY | Vorbis Java vs Native SNR=%.2f dB (bytes=%d)", vorbisSnr, nativeVorbisPcm.length));
-        assertTrue("Vorbis SNR too low: " + vorbisSnr, vorbisSnr > 60.0);
+        // 2. Verify FLAC PCM length & energy (reference lossless)
+        byte[] nativeFlacPcm = decodeAll(flac, 0, NORMALIZATION_FACTOR, 3000, NativeFlacDecoder::new);
+        double flacRms = computeRms(nativeFlacPcm);
+        Log.i(TAG, String.format(Locale.US, "VERIFY | FLAC bytes=%d rms=%.1f", nativeFlacPcm.length, flacRms));
+        assertEquals("3s 44.1kHz stereo 16-bit FLAC should be 529200 bytes", 44100 * 3 * 4, nativeFlacPcm.length);
 
-        // 3. Verify Spotify 0xa7 header prefix handling on Vorbis + seeking
+        // 3. Verify Vorbis PCM matches FLAC reference energy & length
+        byte[] nativeVorbisPcm = decodeAll(ogg, 0, NORMALIZATION_FACTOR, 3000, NativeVorbisDecoder::new);
+        double vorbisRms = computeRms(nativeVorbisPcm);
+        double vorbisVsFlacSnr = computeSnrDb(nativeFlacPcm, nativeVorbisPcm);
+        Log.i(TAG, String.format(Locale.US, "VERIFY | Native Vorbis bytes=%d rms=%.1f SNR_vs_FLAC=%.2f dB",
+                nativeVorbisPcm.length, vorbisRms, vorbisVsFlacSnr));
+        assertEquals("Vorbis decoded byte length mismatch", nativeFlacPcm.length, nativeVorbisPcm.length);
+        assertTrue("Vorbis RMS should match FLAC RMS closely", Math.abs(flacRms - vorbisRms) / flacRms < 0.05);
+
+        // 4. Verify Spotify 0xa7 header prefix handling on Vorbis
         byte[] spotifyPrefixedOgg = new byte[0xa7 + ogg.length];
         Arrays.fill(spotifyPrefixedOgg, 0, 0xa7, (byte) 0x5A);
         System.arraycopy(ogg, 0, spotifyPrefixedOgg, 0xa7, ogg.length);
@@ -337,22 +344,13 @@ public class DecoderBenchmarkTest {
         assertEquals("Prefixed Vorbis length mismatch", nativeVorbisPcm.length, prefixedPcm.length);
         assertTrue("Prefixed Vorbis bytes must match exactly", Arrays.equals(nativeVorbisPcm, prefixedPcm));
 
-        // 4. Verify MP3 PCM energy & length + time() works (unlike Java Mp3Decoder)
-        byte[] javaMp3Pcm = decodeAll(mp3, 0, NORMALIZATION_FACTOR, 3000, Mp3Decoder::new);
+        // 5. Verify MP3 PCM energy & length
         byte[] nativeMp3Pcm = decodeAll(mp3, 0, NORMALIZATION_FACTOR, 3000, NativeMp3Decoder::new);
-        double javaMp3Rms = computeRms(javaMp3Pcm);
         double nativeMp3Rms = computeRms(nativeMp3Pcm);
-        Log.i(TAG, String.format(Locale.US, "VERIFY | MP3 Java bytes=%d rms=%.1f | Native bytes=%d rms=%.1f",
-                javaMp3Pcm.length, javaMp3Rms, nativeMp3Pcm.length, nativeMp3Rms));
-        assertTrue("Native MP3 RMS should match Java MP3 within 10%",
-                Math.abs(javaMp3Rms - nativeMp3Rms) / javaMp3Rms < 0.10);
-
-        // 5. Verify FLAC PCM length & energy & seek accuracy
-        byte[] nativeFlacPcm = decodeAll(flac, 0, NORMALIZATION_FACTOR, 3000, NativeFlacDecoder::new);
-        double flacRms = computeRms(nativeFlacPcm);
-        Log.i(TAG, String.format(Locale.US, "VERIFY | FLAC bytes=%d rms=%.1f", nativeFlacPcm.length, flacRms));
-        assertEquals("3s 44.1kHz stereo 16-bit FLAC should be 529200 bytes", 44100 * 3 * 4, nativeFlacPcm.length);
-        assertTrue("FLAC RMS should match Vorbis RMS closely", Math.abs(flacRms - computeRms(nativeVorbisPcm)) / flacRms < 0.05);
+        Log.i(TAG, String.format(Locale.US, "VERIFY | Native MP3 bytes=%d rms=%.1f",
+                nativeMp3Pcm.length, nativeMp3Rms));
+        assertTrue("Native MP3 RMS should match FLAC RMS within 10%",
+                Math.abs(flacRms - nativeMp3Rms) / flacRms < 0.10);
 
         // 6. Verify seek + time() accuracy on all 3 native decoders
         verifySeekAndTime("NativeVorbis", ogg, NativeVorbisDecoder::new, 3000, 1500, 100);
@@ -398,23 +396,15 @@ public class DecoderBenchmarkTest {
                 Runtime.getRuntime().availableProcessors(), NativeDecoders.isAvailable()));
 
         // Vorbis 96k / 160k / 320k
-        runBenchmark("Java Vorbis 96k", "bench/vorbis_96k.ogg", VorbisDecoder::new);
         runBenchmark("Native Vorbis 96k", "bench/vorbis_96k.ogg", NativeVorbisDecoder::new);
-
-        runBenchmark("Java Vorbis 160k", "bench/vorbis_160k.ogg", VorbisDecoder::new);
         runBenchmark("Native Vorbis 160k", "bench/vorbis_160k.ogg", NativeVorbisDecoder::new);
-
-        runBenchmark("Java Vorbis 320k", "bench/vorbis_320k.ogg", VorbisDecoder::new);
         runBenchmark("Native Vorbis 320k", "bench/vorbis_320k.ogg", NativeVorbisDecoder::new);
 
         // MP3 160k / 320k
-        runBenchmark("Java MP3 160k", "bench/mp3_160k.mp3", Mp3Decoder::new);
         runBenchmark("Native MP3 160k", "bench/mp3_160k.mp3", NativeMp3Decoder::new);
-
-        runBenchmark("Java MP3 320k", "bench/mp3_320k.mp3", Mp3Decoder::new);
         runBenchmark("Native MP3 320k", "bench/mp3_320k.mp3", NativeMp3Decoder::new);
 
-        // FLAC 16-bit & 24-bit (new capability)
+        // FLAC 16-bit & 24-bit
         runBenchmark("Native FLAC 16-bit", "bench/flac_16bit.flac", NativeFlacDecoder::new);
         runBenchmark("Native FLAC 24-bit", "bench/flac_24bit.flac", NativeFlacDecoder::new);
     }

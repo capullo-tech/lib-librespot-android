@@ -18,14 +18,11 @@ package xyz.gianlu.librespot.metadata;
 
 import org.jetbrains.annotations.NotNull;
 
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
-
 /**
  * @author devgianlu
  */
 public final class PlaylistId implements SpotifyId {
-    private static final Pattern PATTERN = Pattern.compile("spotify:playlist:(.{22})");
+    private static final String URI_PREFIX = "spotify:playlist:";
     public final String id;
 
     private PlaylistId(@NotNull String id) {
@@ -34,9 +31,12 @@ public final class PlaylistId implements SpotifyId {
 
     @NotNull
     public static PlaylistId fromUri(@NotNull String uri) {
-        Matcher matcher = PATTERN.matcher(uri);
-        if (matcher.find()) return new PlaylistId(matcher.group(1));
-        else throw new IllegalArgumentException("Not a Spotify playlist ID: " + uri);
+        int idx = uri.indexOf(URI_PREFIX);
+        if (idx >= 0 && uri.length() >= idx + URI_PREFIX.length() + 22) {
+            int start = idx + URI_PREFIX.length();
+            return new PlaylistId(uri.substring(start, start + 22));
+        }
+        throw new IllegalArgumentException("Not a Spotify playlist ID: " + uri);
     }
 
     @NotNull
@@ -46,6 +46,18 @@ public final class PlaylistId implements SpotifyId {
 
     @Override
     public @NotNull String toSpotifyUri() {
-        return String.format("spotify:playlist:%s", id);
+        return URI_PREFIX + id;
+    }
+
+    @Override
+    public int hashCode() {
+        return id.hashCode();
+    }
+
+    @Override
+    public boolean equals(Object o) {
+        if (this == o) return true;
+        if (o == null || getClass() != o.getClass()) return false;
+        return id.equals(((PlaylistId) o).id);
     }
 }

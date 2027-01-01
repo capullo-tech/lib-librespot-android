@@ -33,11 +33,17 @@ public:
 
     // Ensure an entry exists for streamId (O(1) lookup, O(1) free-slot reuse).
     bool createIfNeeded(const std::string& streamId);
+    // Ensure an entry exists and return its slot index >= 0, or -1 on error.
+    int32_t createOrGetSlot(const std::string& streamId);
 
     // Chunk bitmap accessors (zero syscalls; direct mmap page access).
     // Returns 1 = present, 0 = absent, -1 = entry not found / invalid index.
     int hasChunk(const std::string& streamId, int32_t chunkIndex);
     bool setChunk(const std::string& streamId, int32_t chunkIndex, bool value);
+
+    // Slot-indexed fast paths (zero JNI string marshaling, zero hash map lookup).
+    int hasChunkAtSlot(int32_t slot, int32_t chunkIndex);
+    bool setChunkAtSlot(int32_t slot, int32_t chunkIndex, bool value);
 
     // Header accessors (header values are stored as ASCII hex strings, matching Java CacheJournal).
     bool getHeaderHex(const std::string& streamId, uint8_t headerId, std::string& outHex);

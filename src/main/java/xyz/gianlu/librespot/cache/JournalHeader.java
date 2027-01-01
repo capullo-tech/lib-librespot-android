@@ -36,8 +36,9 @@ public final class JournalHeader {
 
     @Nullable
     public static JournalHeader find(List<JournalHeader> headers, byte id) {
+        int target = id & 0xFF;
         for (JournalHeader header : headers)
-            if (header.id == id)
+            if ((header.id & 0xFF) == target)
                 return header;
 
         return null;

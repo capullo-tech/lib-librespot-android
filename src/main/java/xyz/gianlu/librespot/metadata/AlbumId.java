@@ -17,55 +17,94 @@
 package xyz.gianlu.librespot.metadata;
 
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 import xyz.gianlu.librespot.common.Base62;
-import xyz.gianlu.librespot.common.Utils;
 
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
+import java.util.Locale;
 
 /**
  * @author Gianlu
  */
 public final class AlbumId implements SpotifyId {
-    private static final Pattern PATTERN = Pattern.compile("spotify:album:(.{22})");
+    private static final String URI_PREFIX = "spotify:album:";
     private static final Base62 BASE62 = Base62.createInstanceWithInvertedCharacterSet();
-    private final String hexId;
+    private final long hi;
+    private final long lo;
+    @Nullable
+    private String cachedHex;
+    @Nullable
+    private String cachedUri;
 
-    private AlbumId(@NotNull String hex) {
-        this.hexId = hex.toLowerCase();
+    private AlbumId(long hi, long lo, @Nullable String hex, @Nullable String uri) {
+        this.hi = hi;
+        this.lo = lo;
+        this.cachedHex = hex;
+        this.cachedUri = uri;
     }
 
     @NotNull
     public static AlbumId fromUri(@NotNull String uri) {
-        Matcher matcher = PATTERN.matcher(uri);
-        if (matcher.find()) {
-            String id = matcher.group(1);
-            return new AlbumId(Utils.bytesToHex(BASE62.decode(id.getBytes(), 16)));
-        } else {
-            throw new IllegalArgumentException("Not a Spotify album ID: " + uri);
+        int idx = uri.indexOf(URI_PREFIX);
+        if (idx >= 0 && uri.length() >= idx + URI_PREFIX.length() + 22) {
+            int start = idx + URI_PREFIX.length();
+            long[] hiLo = new long[2];
+            BASE62.decode128(uri, start, 22, hiLo);
+            String exact = (idx == 0 && uri.length() == start + 22) ? uri : null;
+            return new AlbumId(hiLo[0], hiLo[1], null, exact);
         }
+        throw new IllegalArgumentException("Not a Spotify album ID: " + uri);
     }
 
     @NotNull
     public static AlbumId fromBase62(@NotNull String base62) {
-        return new AlbumId(Utils.bytesToHex(BASE62.decode(base62.getBytes(), 16)));
+        long[] hiLo = new long[2];
+        BASE62.decode128(base62, 0, base62.length(), hiLo);
+        String uri = base62.length() == 22 ? (URI_PREFIX + base62) : null;
+        return new AlbumId(hiLo[0], hiLo[1], null, uri);
     }
 
     @NotNull
     public static AlbumId fromHex(@NotNull String hex) {
-        return new AlbumId(hex);
+        String lower = hex.toLowerCase(Locale.ROOT);
+        if (lower.length() == 32) {
+            return new AlbumId(GidUtils.parseHexLong(lower, 0), GidUtils.parseHexLong(lower, 16), lower, null);
+        }
+        return new AlbumId(0L, 0L, lower, null);
     }
 
     public @NotNull String toMercuryUri() {
-        return "hm://metadata/4/album/" + hexId;
+        return "hm://metadata/4/album/" + hexId();
     }
 
     @Override
     public @NotNull String toSpotifyUri() {
-        return "spotify:album:" + new String(BASE62.encode(Utils.hexToBytes(hexId)));
+        String uri = cachedUri;
+        if (uri == null) {
+            uri = GidUtils.toSpotifyUri(URI_PREFIX, hi, lo, BASE62);
+            cachedUri = uri;
+        }
+        return uri;
     }
 
     public @NotNull String hexId() {
-        return hexId;
+        String hex = cachedHex;
+        if (hex == null) {
+            hex = GidUtils.toHexLower(hi, lo);
+            cachedHex = hex;
+        }
+        return hex;
+    }
+
+    @Override
+    public int hashCode() {
+        return GidUtils.hash(hi, lo);
+    }
+
+    @Override
+    public boolean equals(Object o) {
+        if (this == o) return true;
+        if (o == null || getClass() != o.getClass()) return false;
+        AlbumId other = (AlbumId) o;
+        return hi == other.hi && lo == other.lo;
     }
 }

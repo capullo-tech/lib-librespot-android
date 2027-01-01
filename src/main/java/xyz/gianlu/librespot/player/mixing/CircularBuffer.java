@@ -45,17 +45,17 @@ public class CircularBuffer implements Closeable {
     }
 
     private void awaitSpace(int count) throws InterruptedException {
-        while (free() < count && !closed)
-            awaitSpace.await(100, TimeUnit.MILLISECONDS);
+        while (freeLocked() < count && !closed)
+            awaitSpace.await();
     }
 
     protected void awaitData(int count) throws InterruptedException {
-        while (available() < count && !closed)
-            awaitData.await(100, TimeUnit.MILLISECONDS);
+        while (availableLocked() < count && !closed)
+            awaitData.await();
     }
 
     public void write(byte[] b, int off, int len) {
-        if (closed) return;
+        if (closed || len <= 0) return;
 
         lock.lock();
 
@@ -63,10 +63,15 @@ public class CircularBuffer implements Closeable {
             awaitSpace(len);
             if (closed) return;
 
-            for (int i = off; i < off + len; i++) {
-                data[tail++] = b[i];
-                if (tail == data.length)
-                    tail = 0;
+            int first = Math.min(len, data.length - tail);
+            System.arraycopy(b, off, data, tail, first);
+            tail += first;
+            if (tail == data.length) tail = 0;
+
+            int rem = len - first;
+            if (rem > 0) {
+                System.arraycopy(b, off + first, data, 0, rem);
+                tail = rem;
             }
 
             awaitData.signal();
@@ -99,6 +104,7 @@ public class CircularBuffer implements Closeable {
 
     public int read(byte[] b, int off, int len) {
         if (closed) return -1;
+        if (len <= 0) return 0;
 
         lock.lock();
 
@@ -106,19 +112,28 @@ public class CircularBuffer implements Closeable {
             awaitData(len);
             if (closed) return -1;
 
-            int dest = off;
-            for (int i = 0; i < len; i += 2, dest += 2) {
-                b[dest] = (byte) readInternal();
-                b[dest + 1] = (byte) readInternal();
-            }
+            copyOutLocked(b, off, len);
 
             awaitSpace.signal();
-            return dest - off;
+            return len;
         } catch (InterruptedException ignored) {
             if (closed) return -1;
             else return 0;
         } finally {
             lock.unlock();
+        }
+    }
+
+    protected final void copyOutLocked(byte[] b, int off, int len) {
+        int first = Math.min(len, data.length - head);
+        System.arraycopy(data, head, b, off, first);
+        head += first;
+        if (head == data.length) head = 0;
+
+        int rem = len - first;
+        if (rem > 0) {
+            System.arraycopy(data, 0, b, off + first, rem);
+            head = rem;
         }
     }
 
@@ -155,10 +170,7 @@ public class CircularBuffer implements Closeable {
         }
     }
 
-    /**
-     * @return The number of bytes that can be read at this moment in time without blocking.
-     */
-    public int available() {
+    private int availableLocked() {
         if (head > tail) {
             return tail + (data.length - head);
         } else if (head < tail) {
@@ -169,15 +181,36 @@ public class CircularBuffer implements Closeable {
     }
 
     /**
-     * @return The number of bytes that can be written at this moment in time without blocking.
+     * @return The number of bytes that can be read at this moment in time without blocking.
      */
-    public int free() {
+    public int available() {
+        lock.lock();
+        try {
+            return availableLocked();
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    private int freeLocked() {
         if (head > tail) {
             return head - tail - 1;
         } else if (head < tail) {
             return (data.length - 1 - tail) + head;
         } else {
             return data.length - 1; // head and tail are the same, initial position only
+        }
+    }
+
+    /**
+     * @return The number of bytes that can be written at this moment in time without blocking.
+     */
+    public int free() {
+        lock.lock();
+        try {
+            return freeLocked();
+        } finally {
+            lock.unlock();
         }
     }
 

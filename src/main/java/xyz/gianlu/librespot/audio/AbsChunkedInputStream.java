@@ -38,6 +38,8 @@ public abstract class AbsChunkedInputStream extends SeekableInputStream implemen
     private volatile ChunkException chunkException = null;
     private int pos = 0;
     private int mark = 0;
+    private int lastPrefetchChunk = -1;
+    private final byte[] oneByte = new byte[1];
     private volatile boolean closed = false;
     private int decodedLength = 0;
 
@@ -290,6 +292,11 @@ public abstract class AbsChunkedInputStream extends SeekableInputStream implemen
     /**
      * Check if {@param chunk} is available or wait until it becomes, also handles the retry mechanism.
      */
+    private static long retryBackoffMs(int retryCount) {
+        int exp = Math.min(Math.max(retryCount - 1, 0), 4);
+        return 250L << exp; // 250ms, 500ms, 1s, 2s, 4s
+    }
+
     private void checkAvailability(int chunk, boolean wait, boolean halted) throws IOException {
         if (halted && !wait) throw new IllegalArgumentException();
 
@@ -305,36 +312,44 @@ public abstract class AbsChunkedInputStream extends SeekableInputStream implemen
             }
         }
 
-        int[] toRequest = new int[PRELOAD_AHEAD + 1];
-        int toRequestCount = 0;
-        synchronized (waitLock) {
-            if (closed) throw new IOException("Stream is closed!");
-
-            if (!requestedChunks()[chunk] && !availableChunks()[chunk]) {
-                requestedChunks()[chunk] = true;
-                toRequest[toRequestCount++] = chunk;
-            }
-
+        boolean isHalted = halted;
+        while (true) {
+            int requestMask = 0;
             int preloadEnd = Math.min(chunks() - 1, chunk + PRELOAD_AHEAD);
-            for (int i = chunk + 1; i <= preloadEnd; i++) {
-                if (!requestedChunks()[i] && !availableChunks()[i] && retries[i] < PRELOAD_CHUNK_RETRIES) {
-                    requestedChunks()[i] = true;
-                    toRequest[toRequestCount++] = i;
+            synchronized (waitLock) {
+                if (closed) throw new IOException("Stream is closed!");
+
+                boolean[] req = requestedChunks();
+                boolean[] avail = availableChunks();
+                if (!req[chunk] && !avail[chunk]) {
+                    req[chunk] = true;
+                    requestMask |= 1;
+                }
+
+                for (int i = chunk + 1; i <= preloadEnd; i++) {
+                    if (!req[i] && !avail[i] && retries[i] < PRELOAD_CHUNK_RETRIES) {
+                        req[i] = true;
+                        requestMask |= (1 << (i - chunk));
+                    }
                 }
             }
-        }
 
-        for (int k = 0; k < toRequestCount; k++) {
-            requestChunkFromStream(toRequest[k]);
-        }
+            if (requestMask != 0) {
+                for (int k = 0; k <= PRELOAD_AHEAD; k++) {
+                    if ((requestMask & (1 << k)) != 0) {
+                        requestChunkFromStream(chunk + k);
+                    }
+                }
+            }
 
-        if (wait) {
+            if (!wait) return;
+
             boolean retry = false;
             synchronized (waitLock) {
                 if (closed) throw new IOException("Stream is closed!");
                 if (availableChunks()[chunk] && buffer()[chunk] != null) return;
 
-                if (!halted) streamReadHalted(chunk, System.currentTimeMillis());
+                if (!isHalted) streamReadHalted(chunk, System.currentTimeMillis());
 
                 while (!closed && (!availableChunks()[chunk] || buffer()[chunk] == null)) {
                     try {
@@ -358,50 +373,53 @@ public abstract class AbsChunkedInputStream extends SeekableInputStream implemen
                 }
 
                 waitForChunk = -1;
-                if (!retry) streamReadResumed(chunk, System.currentTimeMillis());
-            }
-
-            if (retry) {
-                try {
-                    Thread.sleep((long) (Math.log10(retries[chunk]) * 1000));
-                } catch (InterruptedException ignored) {
+                if (!retry) {
+                    streamReadResumed(chunk, System.currentTimeMillis());
+                    return;
                 }
-
-                checkAvailability(chunk, true, true); // We must exit the synchronized block!
             }
+
+            try {
+                Thread.sleep(retryBackoffMs(retries[chunk]));
+            } catch (InterruptedException ignored) {
+            }
+            isHalted = true;
         }
     }
 
     private void checkAvailabilityNative(long handle, int chunk, boolean wait, boolean halted) throws IOException {
-        int[] toRequest = new int[PRELOAD_AHEAD + 1];
-        int toRequestCount = 0;
-        synchronized (waitLock) {
-            if (closed) throw new IOException("Stream is closed!");
-
-            if (NativeDecoders.nativeChunkStoreTryMarkRequested(handle, chunk)) {
-                toRequest[toRequestCount++] = chunk;
-            }
-
+        boolean isHalted = halted;
+        while (true) {
             int preloadEnd = Math.min(chunks() - 1, chunk + PRELOAD_AHEAD);
+            int eligibleMask = 1; // bit 0 = target chunk always eligible
             for (int i = chunk + 1; i <= preloadEnd; i++) {
-                if (retries[i] < PRELOAD_CHUNK_RETRIES &&
-                        NativeDecoders.nativeChunkStoreTryMarkRequested(handle, i)) {
-                    toRequest[toRequestCount++] = i;
+                if (retries[i] < PRELOAD_CHUNK_RETRIES) {
+                    eligibleMask |= (1 << (i - chunk));
                 }
             }
-        }
 
-        for (int k = 0; k < toRequestCount; k++) {
-            requestChunkFromStream(toRequest[k]);
-        }
+            int requestMask;
+            synchronized (waitLock) {
+                if (closed) throw new IOException("Stream is closed!");
+                requestMask = NativeDecoders.nativeChunkStoreTryMarkPrefetch(handle, chunk, PRELOAD_AHEAD, eligibleMask);
+            }
 
-        if (wait) {
+            if (requestMask != 0) {
+                for (int k = 0; k <= PRELOAD_AHEAD; k++) {
+                    if ((requestMask & (1 << k)) != 0) {
+                        requestChunkFromStream(chunk + k);
+                    }
+                }
+            }
+
+            if (!wait) return;
+
             boolean retry = false;
             synchronized (waitLock) {
                 if (closed) throw new IOException("Stream is closed!");
                 if (NativeDecoders.nativeChunkStoreIsAvailable(handle, chunk)) return;
 
-                if (!halted) streamReadHalted(chunk, System.currentTimeMillis());
+                if (!isHalted) streamReadHalted(chunk, System.currentTimeMillis());
 
                 while (!closed && !NativeDecoders.nativeChunkStoreIsAvailable(handle, chunk)) {
                     try {
@@ -428,17 +446,17 @@ public abstract class AbsChunkedInputStream extends SeekableInputStream implemen
                 }
 
                 waitForChunk = -1;
-                if (!retry) streamReadResumed(chunk, System.currentTimeMillis());
-            }
-
-            if (retry) {
-                try {
-                    Thread.sleep((long) (Math.log10(retries[chunk]) * 1000));
-                } catch (InterruptedException ignored) {
+                if (!retry) {
+                    streamReadResumed(chunk, System.currentTimeMillis());
+                    return;
                 }
-
-                checkAvailability(chunk, true, true); // Exit synchronized block before retry!
             }
+
+            try {
+                Thread.sleep(retryBackoffMs(retries[chunk]));
+            } catch (InterruptedException ignored) {
+            }
+            isHalted = true;
         }
     }
 
@@ -484,7 +502,10 @@ public abstract class AbsChunkedInputStream extends SeekableInputStream implemen
                     if (copied > 0) {
                         i += copied;
                         pos += copied;
-                        prefetchFromChunk(chunk);
+                        if (chunk != lastPrefetchChunk) {
+                            lastPrefetchChunk = chunk;
+                            prefetchFromChunk(chunk);
+                        }
                     } else if (copied == 0) {
                         ensureChunkAvailable(chunk);
                     } else {
@@ -525,9 +546,8 @@ public abstract class AbsChunkedInputStream extends SeekableInputStream implemen
         long nativeHandle = acquireNativeChunkStore();
         if (nativeHandle != 0) {
             releaseNativeChunkStore(nativeHandle);
-            byte[] one = new byte[1];
-            int n = read(one, 0, 1);
-            return n <= 0 ? -1 : (one[0] & 0xff);
+            int n = read(oneByte, 0, 1);
+            return n <= 0 ? -1 : (oneByte[0] & 0xff);
         }
 
         int chunk = pos / CHUNK_SIZE;
