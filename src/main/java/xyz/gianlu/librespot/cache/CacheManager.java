@@ -60,6 +60,8 @@ public class CacheManager implements Closeable {
     private final CacheJournal journal;
     private final boolean useNative;
     private final Map<String, SharedFile> openFiles = new HashMap<>();
+    private final Thread maintenanceThread;
+    private volatile boolean closed = false;
 
     public CacheManager(@NotNull Session.Configuration conf) throws IOException {
         this(conf, NativeDecoders.isAvailable());
@@ -70,6 +72,7 @@ public class CacheManager implements Closeable {
             parent = null;
             journal = null;
             useNative = false;
+            maintenanceThread = null;
             return;
         }
 
@@ -80,11 +83,13 @@ public class CacheManager implements Closeable {
         this.journal = new CacheJournal(parent, tryNative);
         this.useNative = this.journal.isUsingNative();
 
-        new Thread(() -> {
+        Thread t = new Thread(() -> {
             try {
+                if (closed) return;
                 List<String> entries = journal.getEntries();
                 Iterator<String> iter = entries.iterator();
                 while (iter.hasNext()) {
+                    if (closed) return;
                     String id = iter.next();
                     if (!exists(parent, id)) {
                         iter.remove();
@@ -92,22 +97,51 @@ public class CacheManager implements Closeable {
                     }
                 }
 
-                if (conf.doCacheCleanUp) {
+                if (conf.doCacheCleanUp && !closed) {
+                    long now = System.currentTimeMillis();
                     for (String id : entries) {
+                        if (closed) return;
                         JournalHeader header = journal.getHeader(id, HEADER_TIMESTAMP);
                         if (header == null) continue;
 
-                        long timestamp = new BigInteger(header.value).longValue() * 1000;
-                        if (System.currentTimeMillis() - timestamp > CLEAN_UP_THRESHOLD)
+                        long timestamp = decodeUnsignedLong(header.value) * 1000L;
+                        if (now - timestamp > CLEAN_UP_THRESHOLD)
                             remove(id);
                     }
                 }
 
                 LOGGER.info("There are {} cached entries.", entries.size());
             } catch (IOException ex) {
-                LOGGER.warn("Failed performing maintenance operations.", ex);
+                if (!closed) LOGGER.warn("Failed performing maintenance operations.", ex);
             }
-        }, "cache-maintenance").start();
+        }, "cache-maintenance");
+        t.setDaemon(true);
+        t.setPriority(Thread.MIN_PRIORITY);
+        this.maintenanceThread = t;
+        t.start();
+    }
+
+    private static byte[] encodeUnsignedLong(long value) {
+        if (value == 0L) return new byte[]{0};
+        byte[] tmp = new byte[8];
+        int pos = 8;
+        long v = value;
+        while (v != 0L) {
+            tmp[--pos] = (byte) (v & 0xFFL);
+            v >>>= 8;
+        }
+        int len = 8 - pos;
+        byte[] out = new byte[len];
+        System.arraycopy(tmp, pos, out, 0, len);
+        return out;
+    }
+
+    private static long decodeUnsignedLong(byte[] bytes) {
+        long v = 0L;
+        for (byte b : bytes) {
+            v = (v << 8) | (b & 0xFFL);
+        }
+        return v;
     }
 
     boolean isUsingNative() {
@@ -116,30 +150,36 @@ public class CacheManager implements Closeable {
 
     @NotNull
     private static File getCacheFile(@NotNull File parent, @NotNull String hex) throws IOException {
-        String dir = hex.substring(0, 2);
-        parent = new File(parent, "/" + dir + "/");
-        if (!parent.exists() && !parent.mkdirs()) throw new IOException("Couldn't create cache directories!");
-        return new File(parent, hex);
+        File dir = new File(parent, hex.substring(0, 2));
+        if (!dir.exists() && !dir.mkdirs()) throw new IOException("Couldn't create cache directories!");
+        return new File(dir, hex);
+    }
+
+    @NotNull
+    private static File getCacheFileNoMkdir(@NotNull File parent, @NotNull String hex) {
+        return new File(new File(parent, hex.substring(0, 2)), hex);
     }
 
     private static boolean exists(@NotNull File parent, @NotNull String hex) {
-        String dir = hex.substring(0, 2);
-        parent = new File(parent, "/" + dir + "/");
-        return new File(parent, hex).exists();
+        return getCacheFileNoMkdir(parent, hex).exists();
     }
 
     private void remove(@NotNull String streamId) throws IOException {
         journal.remove(streamId);
 
-        File file = getCacheFile(parent, streamId);
+        File file = getCacheFileNoMkdir(parent, streamId);
         if (file.exists() && !file.delete())
-            LOGGER.warn("Couldn't delete cache file: " + file.getAbsolutePath());
+            LOGGER.warn("Couldn't delete cache file: {}", file.getAbsolutePath());
 
         LOGGER.trace("Removed {} from cache.", streamId);
     }
 
     @Override
     public void close() throws IOException {
+        closed = true;
+        if (maintenanceThread != null) {
+            maintenanceThread.interrupt();
+        }
         List<SharedFile> toClose;
         synchronized (openFiles) {
             toClose = new ArrayList<>(openFiles.values());
@@ -154,20 +194,10 @@ public class CacheManager implements Closeable {
 
     // Performs exists(..) cleanup process + removes ALL journal entries
     public void clearEverything() throws IOException {
+        if (journal == null) return;
         List<String> entries = journal.getEntries();
 
-        Iterator<String> iter = entries.iterator();
-        while (iter.hasNext()) {
-            String id = iter.next();
-            if (!exists(parent, id)) {
-                iter.remove();
-                journal.remove(id);
-            }
-        }
-
         for (String id : entries) {
-            JournalHeader header = journal.getHeader(id, HEADER_TIMESTAMP);
-            if (header == null) continue;
             remove(id);
         }
     }
@@ -218,6 +248,9 @@ public class CacheManager implements Closeable {
 
         private final boolean nativeIo;
         private volatile int nativeFd;
+        private final int journalSlot;
+        private volatile long knownFileLength;
+        private final AtomicBoolean updatedTimestamp = new AtomicBoolean(false);
         private final AtomicInteger fdState = new AtomicInteger(0);
         private final Object fdCloseMonitor = new Object();
 
@@ -235,15 +268,63 @@ public class CacheManager implements Closeable {
                     this.nativeIo = true;
                     this.nativeFd = fd;
                     this.io = null;
-                    journal.createIfNeeded(streamId);
+                    this.knownFileLength = Math.max(0L, NativeDecoders.nativeCacheFileLength(fd));
+                    this.journalSlot = journal.createOrGetSlot(streamId);
                     return;
                 }
             }
 
             this.nativeIo = false;
             this.nativeFd = -1;
-            this.io = new RandomAccessFile(file, "rwd");
-            journal.createIfNeeded(streamId);
+            this.io = new RandomAccessFile(file, "rw");
+            this.knownFileLength = this.io.length();
+            this.journalSlot = journal.createOrGetSlot(streamId);
+        }
+
+        long getFileLengthAtLeast(long neededEnd) throws IOException {
+            long cached = knownFileLength;
+            if (cached >= neededEnd) return cached;
+            if (nativeIo) {
+                int fd = acquireFd();
+                long len;
+                try {
+                    len = NativeDecoders.nativeCacheFileLength(fd);
+                } finally {
+                    releaseFd();
+                }
+                if (len > cached) knownFileLength = len;
+                return len;
+            }
+            synchronized (io) {
+                long len = io.length();
+                if (len > cached) knownFileLength = len;
+                return len;
+            }
+        }
+
+        long refreshFileLength() throws IOException {
+            if (nativeIo) {
+                int fd = acquireFd();
+                long len;
+                try {
+                    len = NativeDecoders.nativeCacheFileLength(fd);
+                } finally {
+                    releaseFd();
+                }
+                knownFileLength = Math.max(0L, len);
+                return len;
+            }
+            synchronized (io) {
+                long len = io.length();
+                knownFileLength = len;
+                return len;
+            }
+        }
+
+        void noteWrittenEnd(long endOffset) {
+            if (endOffset > knownFileLength) {
+                knownFileLength = endOffset;
+            }
         }
 
         boolean isNativeIo() {
@@ -328,7 +409,6 @@ public class CacheManager implements Closeable {
         private final SharedFile shared;
         private final RandomAccessFile io;
         private final AtomicBoolean closed = new AtomicBoolean(false);
-        private boolean updatedTimestamp = false;
 
         private Handler(@NotNull String streamId, @NotNull SharedFile shared) {
             this.streamId = streamId;
@@ -341,13 +421,13 @@ public class CacheManager implements Closeable {
         }
 
         private void updateTimestamp() {
-            if (updatedTimestamp) return;
+            if (!shared.updatedTimestamp.compareAndSet(false, true)) return;
 
             try {
-                journal.setHeader(streamId, HEADER_TIMESTAMP, BigInteger.valueOf(System.currentTimeMillis() / 1000).toByteArray());
-                updatedTimestamp = true;
+                journal.setHeader(streamId, HEADER_TIMESTAMP, encodeUnsignedLong(System.currentTimeMillis() / 1000L));
             } catch (IOException ex) {
-                LOGGER.warn("Failed updating timestamp for " + streamId, ex);
+                shared.updatedTimestamp.set(false);
+                LOGGER.warn("Failed updating timestamp for {}", streamId, ex);
             }
         }
 
@@ -372,6 +452,8 @@ public class CacheManager implements Closeable {
 
         /**
          * Checks if the chunk is present in the cache, WITHOUT checking the hash.
+         * Checks the in-memory mmap journal bitmap first (zero syscalls on cache miss),
+         * and supports both full chunks and the final partial chunk of a file.
          *
          * @param index The index of the chunk
          * @return Whether the chunk is available
@@ -379,26 +461,36 @@ public class CacheManager implements Closeable {
         public boolean hasChunk(int index) throws IOException {
             updateTimestamp();
 
-            if (shared.isNativeIo()) {
-                int fd = shared.acquireFd();
-                long len;
-                try {
-                    len = NativeDecoders.nativeCacheFileLength(fd);
-                } finally {
-                    shared.releaseFd();
-                }
-                if (len < (long) (index + 1) * CHUNK_SIZE) {
-                    return false;
-                }
-                return journal.hasChunk(streamId, index);
+            if (!journal.hasChunkAtSlot(shared.journalSlot, streamId, index)) {
+                return false;
             }
 
-            synchronized (io) {
-                if (io.length() < (long) (index + 1) * CHUNK_SIZE)
-                    return false;
+            long chunkStart = (long) index * CHUNK_SIZE;
+            long fullEnd = chunkStart + CHUNK_SIZE;
+            long len = shared.getFileLengthAtLeast(fullEnd);
+            if (len >= fullEnd) {
+                return true;
+            }
+            // Final partial chunk: bytes exist past chunkStart and no subsequent chunk is marked in journal
+            return len > chunkStart && (index + 1 >= CacheJournal.MAX_CHUNKS
+                    || !journal.hasChunkAtSlot(shared.journalSlot, streamId, index + 1));
+        }
+
+        /**
+         * Checks if a chunk of exact expected length {@code expectedLen} is present in cache.
+         */
+        public boolean hasChunk(int index, int expectedLen) throws IOException {
+            if (expectedLen <= 0 || expectedLen > CHUNK_SIZE) {
+                return hasChunk(index);
+            }
+            updateTimestamp();
+
+            if (!journal.hasChunkAtSlot(shared.journalSlot, streamId, index)) {
+                return false;
             }
 
-            return journal.hasChunk(streamId, index);
+            long neededEnd = (long) index * CHUNK_SIZE + expectedLen;
+            return shared.getFileLengthAtLeast(neededEnd) >= neededEnd;
         }
 
         public void readChunk(int index, @NotNull GeneralWritableStream stream) throws IOException, BadChunkHashException {
@@ -409,16 +501,28 @@ public class CacheManager implements Closeable {
          * Reads the given chunk directly into a 0-based off-heap {@link ByteBuffer} using POSIX
          * {@code pread} (zero Java heap chunk allocation). Verifies chunk 0 MD5 natively.
          *
-         * @return Number of bytes read (always {@code CHUNK_SIZE} for full cached chunks).
+         * @return Number of bytes read (may be {@code < CHUNK_SIZE} for the final partial chunk).
          */
         public int readChunkDirect(int index, @NotNull ByteBuffer directDst) throws IOException, BadChunkHashException {
-            if (!directDst.isDirect() || directDst.capacity() < CHUNK_SIZE) {
-                throw new IllegalArgumentException("Expected direct ByteBuffer with capacity >= CHUNK_SIZE");
+            long chunkStart = (long) index * CHUNK_SIZE;
+            long len = shared.getFileLengthAtLeast(chunkStart + CHUNK_SIZE);
+            int expected = (len >= chunkStart + CHUNK_SIZE)
+                    ? CHUNK_SIZE
+                    : (int) Math.max(0L, Math.min(CHUNK_SIZE, len - chunkStart));
+            if (expected <= 0) {
+                throw new IOException(String.format("Couldn't read chunk %d, file length: %d", index, len));
+            }
+            return readChunkDirect(index, directDst, expected);
+        }
+
+        public int readChunkDirect(int index, @NotNull ByteBuffer directDst, int expectedLen) throws IOException, BadChunkHashException {
+            if (!directDst.isDirect() || expectedLen <= 0 || directDst.capacity() < expectedLen) {
+                throw new IllegalArgumentException("Expected direct ByteBuffer with capacity >= " + expectedLen);
             }
             updateTimestamp();
 
             if (!shared.isNativeIo()) {
-                byte[] heap = readChunk(index);
+                byte[] heap = readChunk(index, expectedLen);
                 directDst.clear();
                 directDst.put(heap);
                 directDst.flip();
@@ -430,13 +534,13 @@ public class CacheManager implements Closeable {
             int read;
             try {
                 read = NativeDecoders.nativeCacheFileReadChunkDirect(
-                        fd, index, CHUNK_SIZE, directDst, CHUNK_SIZE, md5);
+                        fd, index, CHUNK_SIZE, directDst, expectedLen, md5);
             } finally {
                 shared.releaseFd();
             }
 
-            if (read != CHUNK_SIZE) {
-                throw new IOException(String.format("Couldn't read full chunk, read: %d, needed: %d", read, CHUNK_SIZE));
+            if (read != expectedLen) {
+                throw new IOException(String.format("Couldn't read full chunk, read: %d, needed: %d", read, expectedLen));
             }
 
             if (index == 0) {
@@ -480,8 +584,10 @@ public class CacheManager implements Closeable {
                 throw new IOException("Failed writing cache chunk " + index);
             }
 
+            shared.noteWrittenEnd((long) index * CHUNK_SIZE + len);
+
             try {
-                journal.setChunk(streamId, index, true);
+                journal.setChunkAtSlot(shared.journalSlot, streamId, index, true);
                 if (index == 0 && md5 != null) {
                     journal.setHeader(streamId, HEADER_HASH, md5);
                 }
@@ -493,7 +599,7 @@ public class CacheManager implements Closeable {
         private void verifyChunkZeroMd5(@NotNull byte[] actualMd5) throws IOException, BadChunkHashException {
             JournalHeader header = journal.getHeader(streamId, HEADER_HASH);
             if (header != null && !Arrays.equals(header.value, actualMd5)) {
-                journal.setChunk(streamId, 0, false);
+                journal.setChunkAtSlot(shared.journalSlot, streamId, 0, false);
                 throw new BadChunkHashException(streamId, header.value, actualMd5);
             }
         }
@@ -506,16 +612,28 @@ public class CacheManager implements Closeable {
          * @throws BadChunkHashException If {@code index == 0} and the hash doesn't match
          */
         public byte[] readChunk(int index) throws IOException, BadChunkHashException {
+            long chunkStart = (long) index * CHUNK_SIZE;
+            long len = shared.getFileLengthAtLeast(chunkStart + CHUNK_SIZE);
+            int expected = (len >= chunkStart + CHUNK_SIZE)
+                    ? CHUNK_SIZE
+                    : (int) Math.max(0L, Math.min(CHUNK_SIZE, len - chunkStart));
+            if (expected <= 0) {
+                throw new IOException(String.format("Couldn't read chunk %d, file length: %d", index, len));
+            }
+            return readChunk(index, expected);
+        }
+
+        public byte[] readChunk(int index, int expectedLen) throws IOException, BadChunkHashException {
             updateTimestamp();
 
             if (shared.isNativeIo()) {
-                byte[] buffer = new byte[CHUNK_SIZE];
+                byte[] buffer = new byte[expectedLen];
                 byte[] md5 = (index == 0) ? new byte[16] : null;
                 int fd = shared.acquireFd();
                 int read;
                 try {
                     read = NativeDecoders.nativeCacheFileReadChunkBytes(
-                            fd, index, CHUNK_SIZE, buffer, CHUNK_SIZE, md5);
+                            fd, index, CHUNK_SIZE, buffer, expectedLen, md5);
                 } finally {
                     shared.releaseFd();
                 }
@@ -531,7 +649,7 @@ public class CacheManager implements Closeable {
             synchronized (io) {
                 io.seek((long) index * CHUNK_SIZE);
 
-                byte[] buffer = new byte[CHUNK_SIZE];
+                byte[] buffer = new byte[expectedLen];
                 int read = io.read(buffer);
                 if (read != buffer.length)
                     throw new IOException(String.format("Couldn't read full chunk, read: %d, needed: %d", read, buffer.length));
@@ -543,7 +661,7 @@ public class CacheManager implements Closeable {
                             MessageDigest digest = MessageDigest.getInstance("MD5");
                             byte[] hash = digest.digest(buffer);
                             if (!Arrays.equals(header.value, hash)) {
-                                journal.setChunk(streamId, index, false);
+                                journal.setChunkAtSlot(shared.journalSlot, streamId, index, false);
                                 throw new BadChunkHashException(streamId, header.value, hash);
                             }
                         } catch (NoSuchAlgorithmException ex) {
@@ -570,8 +688,9 @@ public class CacheManager implements Closeable {
                 if (!ok) {
                     throw new IOException("Failed writing cache chunk " + index);
                 }
+                shared.noteWrittenEnd((long) index * CHUNK_SIZE + buffer.length);
                 try {
-                    journal.setChunk(streamId, index, true);
+                    journal.setChunkAtSlot(shared.journalSlot, streamId, index, true);
                     if (index == 0 && md5 != null) {
                         journal.setHeader(streamId, HEADER_HASH, md5);
                     }
@@ -585,9 +704,10 @@ public class CacheManager implements Closeable {
                 io.seek((long) index * CHUNK_SIZE);
                 io.write(buffer);
             }
+            shared.noteWrittenEnd((long) index * CHUNK_SIZE + buffer.length);
 
             try {
-                journal.setChunk(streamId, index, true);
+                journal.setChunkAtSlot(shared.journalSlot, streamId, index, true);
 
                 if (index == 0) {
                     try {

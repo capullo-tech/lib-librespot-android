@@ -43,6 +43,10 @@ public class AsyncWorker<T> implements Closeable {
         return underlyingProcessor.submit(task);
     }
 
+    public void execute(@NotNull T task) {
+        underlyingProcessor.execute(task);
+    }
+
     public boolean awaitTermination(long timeout, @NotNull TimeUnit unit) throws InterruptedException {
         return underlyingProcessor.awaitTermination(timeout, unit);
     }

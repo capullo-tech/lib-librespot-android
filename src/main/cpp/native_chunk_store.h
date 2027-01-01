@@ -51,6 +51,10 @@ public:
     bool isAvailable(int32_t chunkIndex);
     // Atomically checks (!requested && !available) and marks requested=true if so.
     bool tryMarkRequested(int32_t chunkIndex);
+    // Batched version for [startChunk .. startChunk + maxAhead] in a single mutex acquisition.
+    // Bit k (0 <= k <= maxAhead) in eligibleMask controls whether chunk (startChunk + k) may be requested.
+    // Returns a bitmask of chunks newly marked as requested.
+    uint32_t tryMarkPrefetch(int32_t startChunk, int32_t maxAhead, uint32_t eligibleMask);
     void clearChunkOnError(int32_t chunkIndex);
     void setWaitForChunk(int32_t chunkIndex);
 

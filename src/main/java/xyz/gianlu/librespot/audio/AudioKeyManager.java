@@ -26,24 +26,22 @@ import xyz.gianlu.librespot.core.PacketsReceiver;
 import xyz.gianlu.librespot.core.Session;
 import xyz.gianlu.librespot.crypto.Packet;
 
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
-import java.nio.ByteBuffer;
-import java.util.Collections;
-import java.util.HashMap;
-import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * @author Gianlu
  */
 public final class AudioKeyManager implements PacketsReceiver {
-    private static final byte[] ZERO_SHORT = new byte[]{0, 0};
     private static final Logger LOGGER = LoggerFactory.getLogger(AudioKeyManager.class);
     private static final long AUDIO_KEY_REQUEST_TIMEOUT = 2000;
     private final AtomicInteger seqHolder = new AtomicInteger(0);
-    private final Map<Integer, Callback> callbacks = Collections.synchronizedMap(new HashMap<>());
+    private final ConcurrentHashMap<Integer, CompletableFuture<byte[]>> callbacks = new ConcurrentHashMap<>();
     private final Session session;
 
     public AudioKeyManager(@NotNull Session session) {
@@ -57,92 +55,70 @@ public final class AudioKeyManager implements PacketsReceiver {
 
     @NotNull
     private byte[] getAudioKey(@NotNull ByteString gid, @NotNull ByteString fileId, boolean retry) throws IOException {
-        int seq;
-        synchronized (seqHolder) {
-            seq = seqHolder.getAndIncrement();
-        }
+        int seq = seqHolder.getAndIncrement();
 
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-        fileId.writeTo(out);
-        gid.writeTo(out);
-        out.write(Utils.toByteArray(seq));
-        out.write(ZERO_SHORT);
+        int fileIdLen = fileId.size();
+        int gidLen = gid.size();
+        byte[] packet = new byte[fileIdLen + gidLen + 6];
+        fileId.copyTo(packet, 0);
+        gid.copyTo(packet, fileIdLen);
+        int off = fileIdLen + gidLen;
+        packet[off] = (byte) (seq >>> 24);
+        packet[off + 1] = (byte) (seq >>> 16);
+        packet[off + 2] = (byte) (seq >>> 8);
+        packet[off + 3] = (byte) seq;
+        // packet[off + 4] and packet[off + 5] are already 0 (ZERO_SHORT)
 
-        session.send(Packet.Type.RequestKey, out.toByteArray());
-
-        SyncCallback callback = new SyncCallback();
-        callbacks.put(seq, callback);
-
-        byte[] key = callback.waitResponse();
-        if (key == null) {
+        CompletableFuture<byte[]> future = new CompletableFuture<>();
+        callbacks.put(seq, future);
+        try {
+            session.send(Packet.Type.RequestKey, packet);
+            byte[] key = future.get(AUDIO_KEY_REQUEST_TIMEOUT, TimeUnit.MILLISECONDS);
+            if (key == null) {
+                if (retry) return getAudioKey(gid, fileId, false);
+                else throw new AesKeyException(String.format("Failed fetching audio key! {gid: %s, fileId: %s}",
+                        Utils.bytesToHex(gid), Utils.bytesToHex(fileId)));
+            }
+            return key;
+        } catch (TimeoutException ex) {
             if (retry) return getAudioKey(gid, fileId, false);
-            else throw new AesKeyException(String.format("Failed fetching audio key! {gid: %s, fileId: %s}",
+            throw new AesKeyException(String.format("Failed fetching audio key! {gid: %s, fileId: %s}",
                     Utils.bytesToHex(gid), Utils.bytesToHex(fileId)));
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            throw new IOException(ex);
+        } catch (ExecutionException ex) {
+            Throwable cause = ex.getCause();
+            if (cause instanceof IOException) throw (IOException) cause;
+            throw new IOException(cause);
+        } finally {
+            callbacks.remove(seq, future);
         }
-
-        return key;
     }
 
     @Override
     public void dispatch(@NotNull Packet packet) {
-        ByteBuffer payload = ByteBuffer.wrap(packet.payload);
-        int seq = payload.getInt();
+        byte[] p = packet.payload;
+        if (p.length < 4) return;
+        int seq = ((p[0] & 0xFF) << 24) | ((p[1] & 0xFF) << 16) | ((p[2] & 0xFF) << 8) | (p[3] & 0xFF);
 
-        Callback callback = callbacks.remove(seq);
-        if (callback == null) {
-            LOGGER.warn("Couldn't find callback for seq: " + seq);
+        CompletableFuture<byte[]> future = callbacks.remove(seq);
+        if (future == null) {
+            LOGGER.warn("Couldn't find callback for seq: {}", seq);
             return;
         }
 
         if (packet.is(Packet.Type.AesKey)) {
             byte[] key = new byte[16];
-            payload.get(key);
-            callback.key(key);
+            System.arraycopy(p, 4, key, 0, 16);
+            future.complete(key);
         } else if (packet.is(Packet.Type.AesKeyError)) {
-            short code = payload.getShort();
-            callback.error(code);
-        } else {
-            LOGGER.warn("Couldn't handle packet, cmd: {}, length: {}", packet.type(), packet.payload.length);
-        }
-    }
-
-    private interface Callback {
-        void key(byte[] key);
-
-        void error(short code);
-    }
-
-    private static class SyncCallback implements Callback {
-        private final AtomicReference<byte[]> reference = new AtomicReference<>();
-
-        @Override
-        public void key(byte[] key) {
-            synchronized (reference) {
-                reference.set(key);
-                reference.notifyAll();
-            }
-        }
-
-        @Override
-        public void error(short code) {
+            short code = (short) (((p[4] & 0xFF) << 8) | (p[5] & 0xFF));
             LOGGER.error("Audio key error, code: {}", code);
-
-            synchronized (reference) {
-                reference.set(null);
-                reference.notifyAll();
-            }
-        }
-
-        @Nullable
-        byte[] waitResponse() throws IOException {
-            synchronized (reference) {
-                try {
-                    reference.wait(AUDIO_KEY_REQUEST_TIMEOUT);
-                    return reference.get();
-                } catch (InterruptedException ex) {
-                    throw new IOException(ex); // Wrapping to avoid cluttering the call stack
-                }
-            }
+            future.complete(null);
+        } else {
+            LOGGER.warn("Couldn't handle packet, cmd: {}, length: {}", packet.type(), p.length);
+            future.complete(null);
         }
     }
 

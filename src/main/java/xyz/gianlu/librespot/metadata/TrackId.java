@@ -16,56 +16,111 @@
 
 package xyz.gianlu.librespot.metadata;
 
+import com.google.protobuf.ByteString;
+import com.spotify.context.ContextTrackOuterClass.ContextTrack;
 import org.jetbrains.annotations.NotNull;
-import xyz.gianlu.librespot.common.Utils;
+import org.jetbrains.annotations.Nullable;
 
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
+import java.util.Locale;
 
 /**
  * @author Gianlu
  */
 public final class TrackId implements SpotifyId, PlayableId {
-    static final Pattern PATTERN = Pattern.compile("spotify:track:(.{22})");
-    private final String hexId;
+    static final String URI_PREFIX = "spotify:track:";
+    private final long hi;
+    private final long lo;
+    @Nullable
+    private String cachedHex;
+    @Nullable
+    private String cachedUri;
 
-    private TrackId(@NotNull String hex) {
-        this.hexId = hex.toLowerCase();
+    private TrackId(long hi, long lo, @Nullable String hex, @Nullable String uri) {
+        this.hi = hi;
+        this.lo = lo;
+        this.cachedHex = hex;
+        this.cachedUri = uri;
+    }
+
+    @NotNull
+    static TrackId fromExactUri(@NotNull String uri) {
+        long[] hiLo = new long[2];
+        BASE62.decode128(uri, URI_PREFIX.length(), 22, hiLo);
+        return new TrackId(hiLo[0], hiLo[1], null, uri);
+    }
+
+    @NotNull
+    static TrackId fromGid(@NotNull ByteString gid) {
+        if (gid.size() == 16) {
+            return new TrackId(GidUtils.readLongBe(gid, 0), GidUtils.readLongBe(gid, 8), null, null);
+        }
+        return fromHex(xyz.gianlu.librespot.common.Utils.bytesToHexLower(gid));
     }
 
     @NotNull
     public static TrackId fromUri(@NotNull String uri) {
-        Matcher matcher = PATTERN.matcher(uri);
-        if (matcher.find()) {
-            String id = matcher.group(1);
-            return new TrackId(Utils.bytesToHex(BASE62.decode(id.getBytes(), 16)));
-        } else {
-            throw new IllegalArgumentException("Not a Spotify track ID: " + uri);
+        if (uri.length() == 36 && uri.startsWith(URI_PREFIX)) {
+            return fromExactUri(uri);
         }
+        int idx = uri.indexOf(URI_PREFIX);
+        if (idx >= 0 && uri.length() >= idx + URI_PREFIX.length() + 22) {
+            int start = idx + URI_PREFIX.length();
+            long[] hiLo = new long[2];
+            BASE62.decode128(uri, start, 22, hiLo);
+            String exact = (idx == 0 && uri.length() == start + 22) ? uri : null;
+            return new TrackId(hiLo[0], hiLo[1], null, exact);
+        }
+        throw new IllegalArgumentException("Not a Spotify track ID: " + uri);
     }
 
     @NotNull
     public static TrackId fromBase62(@NotNull String base62) {
-        return new TrackId(Utils.bytesToHex(BASE62.decode(base62.getBytes(), 16)));
+        if (base62.length() <= 26) {
+            long[] hiLo = new long[2];
+            BASE62.decode128(base62, 0, base62.length(), hiLo);
+            String uri = base62.length() == 22 ? (URI_PREFIX + base62) : null;
+            return new TrackId(hiLo[0], hiLo[1], null, uri);
+        }
+        byte[] decoded = BASE62.decode(base62, 0, base62.length(), 16);
+        return fromHex(xyz.gianlu.librespot.common.Utils.bytesToHexLower(decoded));
     }
 
     @NotNull
     public static TrackId fromHex(@NotNull String hex) {
-        return new TrackId(hex);
+        String lower = hex.toLowerCase(Locale.ROOT);
+        if (lower.length() == 32) {
+            return new TrackId(GidUtils.parseHexLong(lower, 0), GidUtils.parseHexLong(lower, 16), lower, null);
+        }
+        byte[] bytes = xyz.gianlu.librespot.common.Utils.hexToBytes(lower);
+        ByteString bs = ByteString.copyFrom(bytes);
+        if (bs.size() == 16) {
+            return new TrackId(GidUtils.readLongBe(bs, 0), GidUtils.readLongBe(bs, 8), lower, null);
+        }
+        return new TrackId(0L, 0L, lower, null);
     }
 
     public @NotNull String toMercuryUri() {
-        return "hm://metadata/4/track/" + hexId;
+        return "hm://metadata/4/track/" + hexId();
     }
 
     @Override
     public @NotNull String toSpotifyUri() {
-        return "spotify:track:" + new String(BASE62.encode(Utils.hexToBytes(hexId), 22));
+        String uri = cachedUri;
+        if (uri == null) {
+            uri = GidUtils.toSpotifyUri(URI_PREFIX, hi, lo, BASE62);
+            cachedUri = uri;
+        }
+        return uri;
     }
 
     @Override
     public @NotNull String hexId() {
-        return hexId;
+        String hex = cachedHex;
+        if (hex == null) {
+            hex = GidUtils.toHexLower(hi, lo);
+            cachedHex = hex;
+        }
+        return hex;
     }
 
     @Override
@@ -76,7 +131,17 @@ public final class TrackId implements SpotifyId, PlayableId {
     @Override
     @NotNull
     public byte[] getGid() {
-        return Utils.hexToBytes(hexId);
+        return GidUtils.toBytes(hi, lo);
+    }
+
+    @Override
+    public boolean matches(@NotNull ContextTrack current) {
+        if (current.hasUri() && !current.getUri().isEmpty()) {
+            return toSpotifyUri().equals(current.getUri());
+        } else if (current.hasGid()) {
+            return GidUtils.matchesByteString(hi, lo, current.getGid());
+        }
+        return false;
     }
 
     @NotNull
@@ -87,7 +152,7 @@ public final class TrackId implements SpotifyId, PlayableId {
 
     @Override
     public int hashCode() {
-        return hexId.hashCode();
+        return GidUtils.hash(hi, lo);
     }
 
     @Override
@@ -95,6 +160,6 @@ public final class TrackId implements SpotifyId, PlayableId {
         if (this == o) return true;
         if (o == null || getClass() != o.getClass()) return false;
         TrackId trackId = (TrackId) o;
-        return hexId.equals(trackId.hexId);
+        return hi == trackId.hi && lo == trackId.lo;
     }
 }

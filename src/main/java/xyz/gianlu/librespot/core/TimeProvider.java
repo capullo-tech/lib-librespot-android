@@ -39,7 +39,7 @@ import java.util.concurrent.atomic.AtomicLong;
 public final class TimeProvider {
     private static final AtomicLong offset = new AtomicLong(0);
     private static final Logger LOGGER = LoggerFactory.getLogger(TimeProvider.class);
-    private static Method method = Method.NTP;
+    private static volatile Method method = Method.NTP;
 
     private TimeProvider() {
     }
@@ -47,16 +47,19 @@ public final class TimeProvider {
     public static void init(@NotNull Session.Configuration conf) {
         switch (method = conf.timeSynchronizationMethod) {
             case NTP:
-                try {
-                    updateWithNtp();
-                } catch (IOException ex) {
-                    LOGGER.warn("Failed updating time!", ex);
-                }
+                // Sync NTP off the critical session-creation path so UDP-blocked networks never add a 6s stall.
+                Thread ntpThread = new Thread(() -> {
+                    try {
+                        updateWithNtp();
+                    } catch (IOException ex) {
+                        LOGGER.warn("Failed updating time!", ex);
+                    }
+                }, "time-provider-ntp");
+                ntpThread.setDaemon(true);
+                ntpThread.start();
                 break;
             case MANUAL:
-                synchronized (offset) {
-                    offset.set(conf.timeManualCorrection);
-                }
+                offset.set(conf.timeManualCorrection);
                 break;
             default:
             case PING:
@@ -72,9 +75,7 @@ public final class TimeProvider {
     }
 
     public static long currentTimeMillis() {
-        synchronized (offset) {
-            return System.currentTimeMillis() + offset.get();
-        }
+        return System.currentTimeMillis() + offset.get();
     }
 
     private static final long NTP_UNIX_EPOCH_DIFF_SEC = 2_208_988_800L;
@@ -83,35 +84,33 @@ public final class TimeProvider {
     private static final int NTP_MAX_ATTEMPTS = 2;
 
     private static void updateWithNtp() throws IOException {
-        synchronized (offset) {
-            InetAddress address = InetAddress.getByName("time.google.com");
-            IOException lastEx = null;
-            for (int attempt = 0; attempt < NTP_MAX_ATTEMPTS; attempt++) {
-                try (DatagramSocket socket = new DatagramSocket()) {
-                    socket.setSoTimeout((int) TimeUnit.SECONDS.toMillis(3));
-                    byte[] buffer = new byte[NTP_PACKET_SIZE];
-                    buffer[0] = 0x1B; // LI=0, VN=3, Mode=3 (client)
+        InetAddress address = InetAddress.getByName("time.google.com");
+        IOException lastEx = null;
+        for (int attempt = 0; attempt < NTP_MAX_ATTEMPTS; attempt++) {
+            try (DatagramSocket socket = new DatagramSocket()) {
+                socket.setSoTimeout((int) TimeUnit.SECONDS.toMillis(3));
+                byte[] buffer = new byte[NTP_PACKET_SIZE];
+                buffer[0] = 0x1B; // LI=0, VN=3, Mode=3 (client)
 
-                    DatagramPacket request = new DatagramPacket(buffer, buffer.length, address, NTP_PORT);
-                    DatagramPacket response = new DatagramPacket(buffer, buffer.length);
-                    long t0 = System.currentTimeMillis();
-                    socket.send(request);
-                    socket.receive(response);
-                    long t1 = System.currentTimeMillis();
+                DatagramPacket request = new DatagramPacket(buffer, buffer.length, address, NTP_PORT);
+                DatagramPacket response = new DatagramPacket(buffer, buffer.length);
+                long t0 = System.currentTimeMillis();
+                socket.send(request);
+                socket.receive(response);
+                long t1 = System.currentTimeMillis();
 
-                    long seconds = readUnsigned32(buffer, 40);
-                    long fraction = readUnsigned32(buffer, 44);
-                    long serverTimeMs = (seconds - NTP_UNIX_EPOCH_DIFF_SEC) * 1000L + (fraction * 1000L) / 0x100000000L;
-                    long offsetValue = serverTimeMs - (t0 + (t1 - t0) / 2);
-                    LOGGER.debug("Loaded time offset from NTP: {}ms", offsetValue);
-                    offset.set(offsetValue);
-                    return;
-                } catch (SocketTimeoutException ex) {
-                    lastEx = ex;
-                }
+                long seconds = readUnsigned32(buffer, 40);
+                long fraction = readUnsigned32(buffer, 44);
+                long serverTimeMs = (seconds - NTP_UNIX_EPOCH_DIFF_SEC) * 1000L + (fraction * 1000L) / 0x100000000L;
+                long offsetValue = serverTimeMs - (t0 + (t1 - t0) / 2);
+                LOGGER.debug("Loaded time offset from NTP: {}ms", offsetValue);
+                offset.set(offsetValue);
+                return;
+            } catch (SocketTimeoutException ex) {
+                lastEx = ex;
             }
-            if (lastEx != null) throw lastEx;
         }
+        if (lastEx != null) throw lastEx;
     }
 
     private static long readUnsigned32(byte[] buf, int off) {
@@ -143,9 +142,7 @@ public final class TimeProvider {
 
             JsonObject obj = JsonParser.parseString(body.string()).getAsJsonObject();
             long diff = obj.get("timestamp").getAsLong() - System.currentTimeMillis();
-            synchronized (offset) {
-                offset.set(diff);
-            }
+            offset.set(diff);
 
             LOGGER.info("Loaded time offset from melody: {}ms", diff);
         } catch (IOException | TokenProvider.TokenException ex) {
@@ -154,14 +151,11 @@ public final class TimeProvider {
     }
 
     public static void updateWithPing(byte[] pingPayload) {
-        if (method != Method.PING) return;
+        if (method != Method.PING || pingPayload == null || pingPayload.length < 4) return;
 
-        synchronized (offset) {
-            long diff = ByteBuffer.wrap(pingPayload).getInt() * 1000L - System.currentTimeMillis();
-            offset.set(diff);
-
-            LOGGER.debug("Loaded time offset from ping: {}ms", diff);
-        }
+        long diff = readUnsigned32(pingPayload, 0) * 1000L - System.currentTimeMillis();
+        offset.set(diff);
+        LOGGER.debug("Loaded time offset from ping: {}ms", diff);
     }
 
     public enum Method {

@@ -14,8 +14,8 @@ namespace librespot {
 // Power-of-2 blocking ring buffer with two-segment memcpy and zero-copy SIMD reads.
 class NativeRingBuffer {
 public:
-    // 16 KB per channel (power of 2, 2x Java CircularBuffer's 8 KB for smoother pacing).
-    static constexpr size_t kCapacity = 16 * 1024;
+    // 32 KB per channel (power of 2, 4x 8 KB decode/sink batch for smooth pacing).
+    static constexpr size_t kCapacity = 32 * 1024;
     static constexpr size_t kMask = kCapacity - 1;
 
     NativeRingBuffer() = default;

@@ -29,10 +29,19 @@ import java.util.Arrays;
 class LookupInterpolator implements GainInterpolator {
     private final float[] tx;
     private final float[] ty;
+    private final float[] slopes;
+    private int lastIndex = 0;
 
     private LookupInterpolator(float[] x, float[] y) {
         this.tx = x;
         this.ty = y;
+        int segs = Math.max(0, x.length - 1);
+        this.slopes = new float[segs];
+        for (int i = 0; i < segs; i++) {
+            float dy = y[i + 1] - y[i];
+            float dx = x[i + 1] - x[i];
+            this.slopes[i] = (dy == 0f || dx == 0f) ? 0f : (dy / dx);
+        }
     }
 
     /**
@@ -61,18 +70,27 @@ class LookupInterpolator implements GainInterpolator {
 
     @Override
     public float interpolate(@Range(from = 0, to = 1) float ix) {
-        if (ix >= tx[tx.length - 1]) return ty[tx.length - 1];
+        int last = tx.length - 1;
+        if (ix >= tx[last]) return ty[last];
         else if (ix <= tx[0]) return ty[0];
 
-        for (int i = 0; i < tx.length - 1; i++) {
-            if (ix >= tx[i] && ix <= tx[i + 1]) {
-                float o_low = ty[i]; // Output (table) low value
-                float i_low = tx[i]; // Input (X-axis) low value
-                float i_delta = tx[i + 1] - tx[i]; // Spread between the two adjacent input values
-                float o_delta = ty[i + 1] - ty[i]; // Spread between the two adjacent table output values
+        int idx = lastIndex;
+        if (idx < last && ix >= tx[idx] && ix <= tx[idx + 1]) {
+            float slope = slopes[idx];
+            return slope == 0f ? ty[idx] : ty[idx] + (ix - tx[idx]) * slope;
+        }
+        int next = idx + 1;
+        if (next < last && ix >= tx[next] && ix <= tx[next + 1]) {
+            lastIndex = next;
+            float slope = slopes[next];
+            return slope == 0f ? ty[next] : ty[next] + (ix - tx[next]) * slope;
+        }
 
-                if (o_delta == 0) return o_low;
-                else return o_low + ((ix - i_low) * o_delta) / i_delta;
+        for (int i = 0; i < last; i++) {
+            if (ix >= tx[i] && ix <= tx[i + 1]) {
+                lastIndex = i;
+                float slope = slopes[i];
+                return slope == 0f ? ty[i] : ty[i] + (ix - tx[i]) * slope;
             }
         }
 

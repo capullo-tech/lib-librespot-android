@@ -20,6 +20,7 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.protobuf.ByteString;
+import com.google.protobuf.UnsafeByteOperations;
 import com.spotify.connectstate.Player;
 import com.spotify.connectstate.Player.ContextPlayerOptions;
 import com.spotify.context.ContextOuterClass.Context;
@@ -59,7 +60,9 @@ public final class ProtoUtils {
     @NotNull
     private static JsonObject mapToJson(@NotNull Map<String, String> map) {
         JsonObject obj = new JsonObject();
-        for (String key : map.keySet()) obj.addProperty(key, map.get(key));
+        for (Map.Entry<String, String> entry : map.entrySet()) {
+            obj.addProperty(entry.getKey(), entry.getValue());
+        }
         return obj;
     }
 
@@ -99,7 +102,8 @@ public final class ProtoUtils {
         page.addProperty("page_url", "");
         page.addProperty("next_page_url", "");
         JsonArray tracksJson = new JsonArray(tracks.size());
-        for (ContextTrack t : tracks) tracksJson.add(trackToJson(t, PlayableId.inferUriPrefix(ps.getContextUri())));
+        String uriPrefix = PlayableId.inferUriPrefix(ps.getContextUri());
+        for (ContextTrack t : tracks) tracksJson.add(trackToJson(t, uriPrefix));
         page.add("tracks", tracksJson);
         page.add("metadata", mapToJson(ps.getPageMetadataMap()));
         pages.add(page);
@@ -129,16 +133,24 @@ public final class ProtoUtils {
         if (uri != null) {
             builder.setUri(uri);
 
-            PlayableId playable = PlayableId.fromUri(uri);
-            if (playable.hasGid()) builder.setGid(ByteString.copyFrom(playable.getGid()));
+            int len = uri.length();
+            if (len == 36 && uri.startsWith("spotify:track:")) {
+                builder.setGid(UnsafeByteOperations.unsafeWrap(PlayableId.BASE62.decode(uri, 14, 22, 16)));
+            } else if (len == 38 && uri.startsWith("spotify:episode:")) {
+                builder.setGid(UnsafeByteOperations.unsafeWrap(PlayableId.BASE62.decode(uri, 16, 22, 16)));
+            } else if (!PlayableId.isDelimiter(uri) && !PlayableId.isLocal(uri)) {
+                PlayableId playable = PlayableId.fromUri(uri);
+                if (playable.hasGid()) builder.setGid(UnsafeByteOperations.unsafeWrap(playable.getGid()));
+            }
         }
 
-        Optional.ofNullable(Utils.optString(obj, "uid", null)).ifPresent(builder::setUid);
+        String uid = Utils.optString(obj, "uid", null);
+        if (uid != null) builder.setUid(uid);
 
         JsonObject metadata = obj.getAsJsonObject("metadata");
         if (metadata != null) {
-            for (String key : metadata.keySet())
-                builder.putMetadata(key, metadata.get(key).getAsString());
+            for (Map.Entry<String, JsonElement> entry : metadata.entrySet())
+                builder.putMetadata(entry.getKey(), entry.getValue().getAsString());
         }
 
         return builder.build();
@@ -146,16 +158,19 @@ public final class ProtoUtils {
 
     @NotNull
     public static List<ContextTrack> jsonToContextTracks(@NotNull JsonArray array) {
-        List<ContextTrack> list = new ArrayList<>(array.size());
-        for (JsonElement elm : array) list.add(jsonToContextTrack(elm.getAsJsonObject()));
+        int n = array.size();
+        List<ContextTrack> list = new ArrayList<>(n);
+        for (int i = 0; i < n; i++) list.add(jsonToContextTrack(array.get(i).getAsJsonObject()));
         return list;
     }
 
     @NotNull
     public static ContextPage jsonToContextPage(@NotNull JsonObject obj) {
         ContextPage.Builder builder = ContextPage.newBuilder();
-        Optional.ofNullable(Utils.optString(obj, "next_page_url", null)).ifPresent(builder::setNextPageUrl);
-        Optional.ofNullable(Utils.optString(obj, "page_url", null)).ifPresent(builder::setPageUrl);
+        String nextPageUrl = Utils.optString(obj, "next_page_url", null);
+        if (nextPageUrl != null) builder.setNextPageUrl(nextPageUrl);
+        String pageUrl = Utils.optString(obj, "page_url", null);
+        if (pageUrl != null) builder.setPageUrl(pageUrl);
 
         JsonArray tracks = obj.getAsJsonArray("tracks");
         if (tracks != null) builder.addAllTracks(jsonToContextTracks(tracks));
@@ -165,8 +180,9 @@ public final class ProtoUtils {
 
     @NotNull
     public static List<ContextPage> jsonToContextPages(@NotNull JsonArray array) {
-        List<ContextPage> list = new ArrayList<>(array.size());
-        for (JsonElement elm : array) list.add(jsonToContextPage(elm.getAsJsonObject()));
+        int n = array.size();
+        List<ContextPage> list = new ArrayList<>(n);
+        for (int i = 0; i < n; i++) list.add(jsonToContextPage(array.get(i).getAsJsonObject()));
         return list;
     }
 
@@ -174,12 +190,13 @@ public final class ProtoUtils {
     public static Player.PlayOrigin jsonToPlayOrigin(@NotNull JsonObject obj) {
         Player.PlayOrigin.Builder builder = Player.PlayOrigin.newBuilder();
 
-        Optional.ofNullable(obj.get("feature_identifier")).ifPresent(elm -> builder.setFeatureIdentifier(elm.getAsString()));
-        Optional.ofNullable(obj.get("feature_version")).ifPresent(elm -> builder.setFeatureVersion(elm.getAsString()));
-        Optional.ofNullable(obj.get("view_uri")).ifPresent(elm -> builder.setViewUri(elm.getAsString()));
-        Optional.ofNullable(obj.get("external_referrer")).ifPresent(elm -> builder.setExternalReferrer(elm.getAsString()));
-        Optional.ofNullable(obj.get("referrer_identifier")).ifPresent(elm -> builder.setReferrerIdentifier(elm.getAsString()));
-        Optional.ofNullable(obj.get("device_identifier")).ifPresent(elm -> builder.setDeviceIdentifier(elm.getAsString()));
+        JsonElement elm;
+        if ((elm = obj.get("feature_identifier")) != null) builder.setFeatureIdentifier(elm.getAsString());
+        if ((elm = obj.get("feature_version")) != null) builder.setFeatureVersion(elm.getAsString());
+        if ((elm = obj.get("view_uri")) != null) builder.setViewUri(elm.getAsString());
+        if ((elm = obj.get("external_referrer")) != null) builder.setExternalReferrer(elm.getAsString());
+        if ((elm = obj.get("referrer_identifier")) != null) builder.setReferrerIdentifier(elm.getAsString());
+        if ((elm = obj.get("device_identifier")) != null) builder.setDeviceIdentifier(elm.getAsString());
 
         return builder.build();
     }
@@ -211,9 +228,10 @@ public final class ProtoUtils {
         ContextPlayerOptions.Builder builder = old == null ? ContextPlayerOptions.newBuilder() : old.toBuilder();
 
         if (obj != null) {
-            Optional.ofNullable(obj.get("repeating_context")).ifPresent(elm -> builder.setRepeatingContext(elm.getAsBoolean()));
-            Optional.ofNullable(obj.get("repeating_track")).ifPresent(elm -> builder.setRepeatingTrack(elm.getAsBoolean()));
-            Optional.ofNullable(obj.get("shuffling_context")).ifPresent(elm -> builder.setShufflingContext(elm.getAsBoolean()));
+            JsonElement elm;
+            if ((elm = obj.get("repeating_context")) != null) builder.setRepeatingContext(elm.getAsBoolean());
+            if ((elm = obj.get("repeating_track")) != null) builder.setRepeatingTrack(elm.getAsBoolean());
+            if ((elm = obj.get("shuffling_context")) != null) builder.setShufflingContext(elm.getAsBoolean());
         }
 
         return builder.build();
@@ -223,18 +241,20 @@ public final class ProtoUtils {
     public static Context jsonToContext(@NotNull JsonObject obj) {
         Context.Builder builder = Context.newBuilder();
 
-        Optional.ofNullable(obj.get("uri")).ifPresent(elm -> builder.setUri(elm.getAsString()));
-        Optional.ofNullable(obj.get("url")).ifPresent(elm -> builder.setUrl(elm.getAsString()));
+        JsonElement elm;
+        if ((elm = obj.get("uri")) != null) builder.setUri(elm.getAsString());
+        if ((elm = obj.get("url")) != null) builder.setUrl(elm.getAsString());
 
         JsonObject metadata = obj.getAsJsonObject("metadata");
         if (metadata != null) {
-            for (String key : metadata.keySet())
-                builder.putMetadata(key, metadata.get(key).getAsString());
+            for (Map.Entry<String, JsonElement> entry : metadata.entrySet())
+                builder.putMetadata(entry.getKey(), entry.getValue().getAsString());
         }
 
-        if (obj.has("pages")) {
-            for (JsonElement elm : obj.getAsJsonArray("pages"))
-                builder.addPages(jsonToContextPage(elm.getAsJsonObject()));
+        JsonArray pages = obj.getAsJsonArray("pages");
+        if (pages != null) {
+            for (int i = 0, n = pages.size(); i < n; i++)
+                builder.addPages(jsonToContextPage(pages.get(i).getAsJsonObject()));
         }
 
         return builder.build();
@@ -258,7 +278,8 @@ public final class ProtoUtils {
     }
 
     public static void copyOverMetadata(@NotNull JsonObject obj, @NotNull Player.PlayerState.Builder to) {
-        for (String key : obj.keySet()) to.putContextMetadata(key, obj.get(key).getAsString());
+        for (Map.Entry<String, JsonElement> entry : obj.entrySet())
+            to.putContextMetadata(entry.getKey(), entry.getValue().getAsString());
     }
 
     public static int indexOfTrackByUid(@NotNull List<ContextTrack> tracks, @NotNull String uid) {
@@ -280,11 +301,8 @@ public final class ProtoUtils {
     }
 
     public static boolean isQueued(@NotNull ContextTrack track) {
-        try {
-            return Boolean.parseBoolean(track.getMetadataOrThrow("is_queued"));
-        } catch (IllegalArgumentException ex) {
-            return false;
-        }
+        String val = track.getMetadataOrDefault("is_queued", null);
+        return val != null && Boolean.parseBoolean(val);
     }
 
     public static void enrichTrack(@NotNull ContextTrack.Builder subject, @NotNull ContextTrack track) {
@@ -319,15 +337,11 @@ public final class ProtoUtils {
             builder.setUri(uriPrefix + new String(PlayableId.BASE62.encode(track.getGid().toByteArray(), 22)));
         }
 
-        try {
-            builder.setAlbumUri(track.getMetadataOrThrow("album_uri"));
-        } catch (IllegalArgumentException ignored) {
-        }
+        String albumUri = track.getMetadataOrDefault("album_uri", null);
+        if (albumUri != null) builder.setAlbumUri(albumUri);
 
-        try {
-            builder.setArtistUri(track.getMetadataOrThrow("artist_uri"));
-        } catch (IllegalArgumentException ignored) {
-        }
+        String artistUri = track.getMetadataOrDefault("artist_uri", null);
+        if (artistUri != null) builder.setArtistUri(artistUri);
 
         builder.putAllMetadata(track.getMetadataMap());
 
@@ -335,14 +349,21 @@ public final class ProtoUtils {
     }
 
     public static void putFilesAsMetadata(@NotNull Player.ProvidedTrack.Builder builder, @NotNull List<Metadata.AudioFile> files) {
-        if (files.size() == 0) return;
+        if (files.isEmpty()) return;
 
-        JsonArray formats = new JsonArray(files.size());
-        for (Metadata.AudioFile file : files) {
-            if (file.hasFormat()) formats.add(file.getFormat().name());
+        StringBuilder sb = new StringBuilder(files.size() * 16 + 2);
+        sb.append('[');
+        int count = 0;
+        for (int i = 0, n = files.size(); i < n; i++) {
+            Metadata.AudioFile file = files.get(i);
+            if (file.hasFormat()) {
+                if (count++ > 0) sb.append(',');
+                sb.append('"').append(file.getFormat().name()).append('"');
+            }
         }
+        sb.append(']');
 
-        if (formats.size() > 0) builder.putMetadata("available_file_formats", formats.toString());
+        if (count > 0) builder.putMetadata("available_file_formats", sb.toString());
     }
 
     public static int getTrackCount(@NotNull Metadata.Album album) {
@@ -355,9 +376,11 @@ public final class ProtoUtils {
     public static List<ContextTrack> join(@NotNull List<ContextPage> pages) {
         if (pages.isEmpty()) return Collections.emptyList();
 
-        List<ContextTrack> tracks = new ArrayList<>();
-        for (ContextPage page : pages)
-            tracks.addAll(page.getTracksList());
+        int total = 0;
+        for (int i = 0, n = pages.size(); i < n; i++) total += pages.get(i).getTracksCount();
+        List<ContextTrack> tracks = new ArrayList<>(total);
+        for (int i = 0, n = pages.size(); i < n; i++)
+            tracks.addAll(pages.get(i).getTracksList());
 
         return tracks;
     }

@@ -35,7 +35,8 @@ import java.util.concurrent.Executors;
 final class PlayerQueue implements Closeable {
     private static final Logger LOGGER = LoggerFactory.getLogger(PlayerQueue.class);
     private final ExecutorService executorService = Executors.newCachedThreadPool(new NameThreadFactory((r) -> "player-queue-" + r.hashCode()));
-    private PlayerQueueEntry head = null;
+    private volatile PlayerQueueEntry head = null;
+    private boolean closed = false;
 
     PlayerQueue() {
     }
@@ -55,7 +56,7 @@ final class PlayerQueue implements Closeable {
      */
     @Nullable
     @Contract(pure = true)
-    synchronized PlayerQueueEntry head() {
+    PlayerQueueEntry head() {
         return head;
     }
 
@@ -75,6 +76,10 @@ final class PlayerQueue implements Closeable {
      * @param entry The entry to add
      */
     synchronized void add(@NotNull PlayerQueueEntry entry) {
+        if (closed) {
+            entry.close();
+            return;
+        }
         if (head == null) head = entry;
         else head.setNext(entry);
         executorService.execute(entry);
@@ -89,7 +94,10 @@ final class PlayerQueue implements Closeable {
      * @param newEntry The new entry
      */
     synchronized void swap(@NotNull PlayerQueueEntry oldEntry, @NotNull PlayerQueueEntry newEntry) {
-        if (head == null) return;
+        if (closed || head == null) {
+            newEntry.close();
+            return;
+        }
 
         boolean swapped;
         if (head == oldEntry) {
@@ -150,9 +158,12 @@ final class PlayerQueue implements Closeable {
      * Clear the queue by closing every entry and shutdown the executor service.
      */
     @Override
-    public void close() {
-        if (head != null) head.clear();
-        executorService.shutdown();
+    public synchronized void close() {
+        closed = true;
+        PlayerQueueEntry h = head;
+        head = null;
+        if (h != null) h.clear();
+        executorService.shutdownNow();
 
         LOGGER.trace("Queue has been cleared.");
     }

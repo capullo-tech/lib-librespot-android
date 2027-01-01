@@ -27,10 +27,14 @@ import java.net.URLDecoder;
 public final class LocalId implements PlayableId {
     private final String uri;
     private final String[] data;
+    private String artist;
+    private String album;
+    private String name;
+    private int duration = -1;
 
     LocalId(@NotNull String uri) {
         this.uri = uri;
-        this.data = uri.substring("spotify:local:".length()).split(":");
+        this.data = xyz.gianlu.librespot.common.Utils.split(uri.substring("spotify:local:".length()), ':');
     }
 
     @Override
@@ -44,35 +48,47 @@ public final class LocalId implements PlayableId {
         return uri;
     }
 
+    private static String decodeUtf8(String s) {
+        try {
+            return URLDecoder.decode(s, "UTF-8");
+        } catch (UnsupportedEncodingException ex) {
+            return s;
+        }
+    }
+
     @NotNull
     public String artist() {
-        try {
-            return URLDecoder.decode(data[0], "UTF-8");
-        } catch (UnsupportedEncodingException ex) {
-            return data[0];
-        }
+        if (artist == null) artist = decodeUtf8(data[0]);
+        return artist;
     }
 
     @NotNull
     public String album() {
-        try {
-            return URLDecoder.decode(data[1], "UTF-8");
-        } catch (UnsupportedEncodingException ex) {
-            return data[1];
-        }
+        if (album == null) album = decodeUtf8(data[1]);
+        return album;
     }
 
     @NotNull
     public String name() {
-        try {
-            return URLDecoder.decode(data[2], "UTF-8");
-        } catch (UnsupportedEncodingException ex) {
-            return data[2];
-        }
+        if (name == null) name = decodeUtf8(data[2]);
+        return name;
     }
 
     public int duration() {
-        return Integer.parseInt(data[3]) * 1000;
+        if (duration == -1) duration = Integer.parseInt(data[3]) * 1000;
+        return duration;
+    }
+
+    @Override
+    public int hashCode() {
+        return uri.hashCode();
+    }
+
+    @Override
+    public boolean equals(Object o) {
+        if (this == o) return true;
+        if (o == null || getClass() != o.getClass()) return false;
+        return uri.equals(((LocalId) o).uri);
     }
 
     @Override

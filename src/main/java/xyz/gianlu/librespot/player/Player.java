@@ -67,7 +67,7 @@ public class Player implements Closeable {
     private final PlayerConfiguration conf;
     private final EventsDispatcher events;
     private final AudioSink sink;
-    private final Map<String, PlaybackMetrics> metrics = new HashMap<>(5);
+    private final Map<String, PlaybackMetrics> metrics = new ConcurrentHashMap<>(8);
     private StateWrapper state;
     private PlayerSession playerSession;
     private ScheduledFuture<?> releaseLineFuture = null;
@@ -103,7 +103,7 @@ public class Player implements Closeable {
 
             @Override
             public void command(DeviceStateHandler.@NotNull Endpoint endpoint, @NotNull DeviceStateHandler.CommandBody data) throws InvalidProtocolBufferException {
-                LOGGER.debug("Received command: " + endpoint);
+                LOGGER.debug("Received command: {}", endpoint);
 
                 switch (endpoint) {
                     case Play:
@@ -150,7 +150,7 @@ public class Player implements Closeable {
                         state.updated();
                         break;
                     default:
-                        LOGGER.warn("Endpoint left unhandled: " + endpoint);
+                        LOGGER.warn("Endpoint left unhandled: {}", endpoint);
                         break;
                 }
             }
@@ -294,11 +294,8 @@ public class Player implements Closeable {
     }
 
     public void notifyAboutUpdatedQueue() {
-        ArrayList<ContextTrack> tracks = new ArrayList<>(state.getPrevTracks());
-        ContextTrack current = state.getCurrentTrack();
-        if (current != null) tracks.add(current);
-        tracks.addAll(state.getNextTracks(true));
-        events.queueChanged(tracks);
+        if (events.listeners.isEmpty()) return;
+        events.queueChanged(state.getQueueSnapshot());
     }
 
     public void notifyAboutUpdatedContextDescription(String newText) {
@@ -484,7 +481,7 @@ public class Player implements Closeable {
 
                     return state.getCurrentPlayableOrThrow();
                 } else {
-                    LOGGER.error("Failed loading next song: " + next);
+                    LOGGER.error("Failed loading next song: {}", next);
                     panicState(PlaybackMetrics.Reason.END_PLAY);
                     return null;
                 }
@@ -575,13 +572,15 @@ public class Player implements Closeable {
     }
 
     private void handleSeek(int pos) {
+        int prevPos = state.getPosition();
         playerSession.seekCurrent(pos);
         state.setPosition(pos);
         events.seeked(pos);
 
-        PlaybackMetrics pm = metrics.get(playerSession.currentPlaybackId());
+        String playbackId = playerSession.currentPlaybackId();
+        PlaybackMetrics pm = playbackId == null ? null : metrics.get(playbackId);
         if (pm != null) {
-            pm.endInterval(state.getPosition());
+            pm.endInterval(prevPos);
             pm.startInterval(pos);
         }
     }
@@ -666,7 +665,7 @@ public class Player implements Closeable {
             state.setPosition(0);
             loadTrack(next == NextPlayable.OK_PLAY || next == NextPlayable.OK_REPEAT, trans);
         } else {
-            LOGGER.error("Failed loading next song: " + next);
+            LOGGER.error("Failed loading next song: {}", next);
             panicState(PlaybackMetrics.Reason.END_PLAY);
         }
     }
@@ -687,7 +686,7 @@ public class Player implements Closeable {
                     loadTrack(true, TransitionInfo.skippedPrev(state));
                 }
             } else {
-                LOGGER.error("Failed loading previous song: " + prev);
+                LOGGER.error("Failed loading previous song: {}", prev);
                 panicState(null);
             }
         } else {
@@ -733,7 +732,7 @@ public class Player implements Closeable {
 
                 LOGGER.debug("Loading context for autoplay (using radio-apollo), uri: {}", state.getContextUri());
             } else {
-                LOGGER.error("Failed retrieving autoplay context, code: " + resp.statusCode);
+                LOGGER.error("Failed retrieving autoplay context, code: {}", resp.statusCode);
 
                 state.setPosition(0);
                 state.setState(true, false, false);
@@ -741,7 +740,7 @@ public class Player implements Closeable {
             }
         } catch (IOException | MercuryClient.MercuryException ex) {
             if (ex instanceof MercuryClient.MercuryException && ((MercuryClient.MercuryException) ex).code == 400) {
-                LOGGER.info("Cannot load autoplay for search context: " + context);
+                LOGGER.info("Cannot load autoplay for search context: {}", context);
 
                 state.setPosition(0);
                 state.setState(true, true, false);
@@ -904,7 +903,11 @@ public class Player implements Closeable {
         if (state != null && deviceStateListener != null)
             state.removeListener(deviceStateListener);
 
-        scheduler.shutdown();
+        if (releaseLineFuture != null) {
+            releaseLineFuture.cancel(true);
+            releaseLineFuture = null;
+        }
+        scheduler.shutdownNow();
         events.close();
 
         LOGGER.info("Closed player.");
@@ -1025,105 +1028,141 @@ public class Player implements Closeable {
     }
 
     private class EventsDispatcher {
-        private final ExecutorService executorService = Executors.newSingleThreadExecutor(new NameThreadFactory((r) -> "player-events-" + r.hashCode()));
-        private final List<EventsListener> listeners = new ArrayList<>();
+        private final ExecutorService executorService;
+        private final List<EventsListener> listeners = new CopyOnWriteArrayList<>();
 
         EventsDispatcher(@NotNull PlayerConfiguration conf) {
+            ThreadPoolExecutor exec = new ThreadPoolExecutor(1, 1, 60L, TimeUnit.SECONDS,
+                    new LinkedBlockingQueue<>(), new NameThreadFactory((r) -> "player-events-" + r.hashCode()));
+            exec.allowCoreThreadTimeOut(true);
+            this.executorService = exec;
         }
 
         void playbackEnded() {
-            for (EventsListener l : new ArrayList<>(listeners))
-                executorService.execute(() -> l.onPlaybackEnded(Player.this));
+            if (listeners.isEmpty()) return;
+            executorService.execute(() -> {
+                for (EventsListener l : listeners) l.onPlaybackEnded(Player.this);
+            });
         }
 
         void playbackPaused() {
+            if (listeners.isEmpty()) return;
             long trackTime = state.getPosition();
-            for (EventsListener l : new ArrayList<>(listeners))
-                executorService.execute(() -> l.onPlaybackPaused(Player.this, trackTime));
+            executorService.execute(() -> {
+                for (EventsListener l : listeners) l.onPlaybackPaused(Player.this, trackTime);
+            });
         }
 
         void playbackResumed() {
+            if (listeners.isEmpty()) return;
             long trackTime = state.getPosition();
-            for (EventsListener l : new ArrayList<>(listeners))
-                executorService.execute(() -> l.onPlaybackResumed(Player.this, trackTime));
+            executorService.execute(() -> {
+                for (EventsListener l : listeners) l.onPlaybackResumed(Player.this, trackTime);
+            });
         }
 
         void playbackFailed(@NotNull Exception ex) {
-            for (EventsListener l : new ArrayList<>(listeners))
-                executorService.execute(() -> l.onPlaybackFailed(Player.this, ex));
+            if (listeners.isEmpty()) return;
+            executorService.execute(() -> {
+                for (EventsListener l : listeners) l.onPlaybackFailed(Player.this, ex);
+            });
         }
 
         void contextChanged() {
+            if (listeners.isEmpty()) return;
             String uri = state.getContextUri();
             if (uri == null) return;
 
-            for (EventsListener l : new ArrayList<>(listeners))
-                executorService.execute(() -> l.onContextChanged(Player.this, uri));
+            executorService.execute(() -> {
+                for (EventsListener l : listeners) l.onContextChanged(Player.this, uri);
+            });
         }
 
         void startedLoading() {
-            for (EventsListener l : new ArrayList<>(listeners))
-                executorService.execute(() -> l.onStartedLoading(Player.this));
+            if (listeners.isEmpty()) return;
+            executorService.execute(() -> {
+                for (EventsListener l : listeners) l.onStartedLoading(Player.this);
+            });
         }
 
         void finishedLoading() {
-            for (EventsListener l : new ArrayList<>(listeners))
-                executorService.execute(() -> l.onFinishedLoading(Player.this));
+            if (listeners.isEmpty()) return;
+            executorService.execute(() -> {
+                for (EventsListener l : listeners) l.onFinishedLoading(Player.this);
+            });
         }
 
         void trackChanged(boolean userInitiated) {
+            if (listeners.isEmpty()) return;
             PlayableId id = state.getCurrentPlayable();
             if (id == null) return;
 
             MetadataWrapper metadata = currentMetadata();
-            for (EventsListener l : new ArrayList<>(listeners))
-                executorService.execute(() -> l.onTrackChanged(Player.this, id, metadata, userInitiated));
+            executorService.execute(() -> {
+                for (EventsListener l : listeners) l.onTrackChanged(Player.this, id, metadata, userInitiated);
+            });
         }
 
         void seeked(int pos) {
-            for (EventsListener l : new ArrayList<>(listeners))
-                executorService.execute(() -> l.onTrackSeeked(Player.this, pos));
+            if (listeners.isEmpty()) return;
+            executorService.execute(() -> {
+                for (EventsListener l : listeners) l.onTrackSeeked(Player.this, pos);
+            });
         }
 
         void volumeChanged(@Range(from = 0, to = Player.VOLUME_MAX) int value) {
+            if (listeners.isEmpty()) return;
             float volume = (float) value / Player.VOLUME_MAX;
 
-            for (EventsListener l : new ArrayList<>(listeners))
-                executorService.execute(() -> l.onVolumeChanged(Player.this, volume));
+            executorService.execute(() -> {
+                for (EventsListener l : listeners) l.onVolumeChanged(Player.this, volume);
+            });
         }
 
         void metadataAvailable() {
+            if (listeners.isEmpty()) return;
             MetadataWrapper metadata = currentMetadata();
             if (metadata == null) return;
 
-            for (EventsListener l : new ArrayList<>(listeners))
-                executorService.execute(() -> l.onMetadataAvailable(Player.this, metadata));
+            executorService.execute(() -> {
+                for (EventsListener l : listeners) l.onMetadataAvailable(Player.this, metadata);
+            });
         }
 
         void playbackHaltStateChanged(boolean halted) {
+            if (listeners.isEmpty()) return;
             long trackTime = state.getPosition();
-            for (EventsListener l : new ArrayList<>(listeners))
-                executorService.execute(() -> l.onPlaybackHaltStateChanged(Player.this, halted, trackTime));
+            executorService.execute(() -> {
+                for (EventsListener l : listeners) l.onPlaybackHaltStateChanged(Player.this, halted, trackTime);
+            });
         }
 
         void inactiveSession(boolean timeout) {
-            for (EventsListener l : new ArrayList<>(listeners))
-                executorService.execute(() -> l.onInactiveSession(Player.this, timeout));
+            if (listeners.isEmpty()) return;
+            executorService.execute(() -> {
+                for (EventsListener l : listeners) l.onInactiveSession(Player.this, timeout);
+            });
         }
 
         void queueChanged(List<ContextTrack> queue) {
-            for (EventsListener l : new ArrayList<>(listeners))
-                executorService.execute(() -> l.onQueueChanged(Player.this, queue));
+            if (listeners.isEmpty()) return;
+            executorService.execute(() -> {
+                for (EventsListener l : listeners) l.onQueueChanged(Player.this, queue);
+            });
         }
 
         void contextDescriptionChanged(String description) {
-            for (EventsListener l : new ArrayList<>(listeners))
-                executorService.execute(() -> l.onContextDescriptionChanged(Player.this, description));
+            if (listeners.isEmpty()) return;
+            executorService.execute(() -> {
+                for (EventsListener l : listeners) l.onContextDescriptionChanged(Player.this, description);
+            });
         }
 
         private void panicState() {
-            for (EventsListener l : new ArrayList<>(listeners))
-                executorService.execute(() -> l.onPanicState(Player.this));
+            if (listeners.isEmpty()) return;
+            executorService.execute(() -> {
+                for (EventsListener l : listeners) l.onPanicState(Player.this);
+            });
         }
 
         public void close() {

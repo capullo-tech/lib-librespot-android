@@ -37,10 +37,11 @@ public interface PlayableId {
 
     @NotNull
     static PlayableId fromUri(@NotNull String uri) {
-        if (isDelimiter(uri)) return new UnsupportedId(uri);
+        int len = uri.length();
+        if (len == 36 && uri.startsWith("spotify:track:")) return TrackId.fromExactUri(uri);
+        else if (len == 38 && uri.startsWith("spotify:episode:")) return EpisodeId.fromExactUri(uri);
+        else if (isDelimiter(uri)) return new UnsupportedId(uri);
         else if (isLocal(uri)) return new LocalId(uri);
-        else if (TrackId.PATTERN.matcher(uri).matches()) return TrackId.fromUri(uri);
-        else if (EpisodeId.PATTERN.matcher(uri).matches()) return EpisodeId.fromUri(uri);
         else throw new IllegalArgumentException("Unknown uri: " + uri);
     }
 
@@ -50,9 +51,9 @@ public interface PlayableId {
         else gid = null;
 
         String uri = id.toSpotifyUri();
-        for (int i = 0; i < tracks.size(); i++) {
+        for (int i = 0, n = tracks.size(); i < n; i++) {
             ContextTrack track = tracks.get(i);
-            if ((track.hasUri() && uri.equals(track.getUri())) || (track.hasGid() && track.getGid().equals(gid)))
+            if ((track.hasUri() && uri.equals(track.getUri())) || (gid != null && track.hasGid() && track.getGid().equals(gid)))
                 return i;
         }
 
@@ -79,12 +80,12 @@ public interface PlayableId {
 
     @NotNull
     static PlayableId from(@NotNull Metadata.Track track) {
-        return TrackId.fromHex(Utils.bytesToHex(track.getGid()));
+        return TrackId.fromGid(track.getGid());
     }
 
     @NotNull
     static PlayableId from(@NotNull Metadata.Episode episode) {
-        return EpisodeId.fromHex(Utils.bytesToHex(episode.getGid()));
+        return EpisodeId.fromGid(episode.getGid());
     }
 
     @NotNull

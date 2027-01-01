@@ -32,11 +32,18 @@ public enum MessageType {
 
     @NotNull
     public static MessageType parse(@NotNull String type) {
-        for (MessageType msg : values())
-            if (msg.val.equals(type))
-                return msg;
-
-        throw new IllegalArgumentException("Unknown MessageType: " + type);
+        switch (type) {
+            case "message":
+                return MESSAGE;
+            case "pong":
+                return PONG;
+            case "request":
+                return REQUEST;
+            case "ping":
+                return PING;
+            default:
+                throw new IllegalArgumentException("Unknown MessageType: " + type);
+        }
     }
 
     @NotNull

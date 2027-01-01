@@ -48,12 +48,16 @@ public final class CdnFeedHelper {
 
     @NotNull
     private static HttpUrl getUrl(@NotNull Session session, @NotNull StorageResolveResponse resp) {
-        String selectedUrl = resp.getCdnurl(session.random().nextInt(resp.getCdnurlCount()));
-        while (selectedUrl.contains("audio4-gm-fb")) {
-            LOGGER.warn("getUrl picked CDN with known issues {} (forcing re-selection)", selectedUrl );
-            selectedUrl = resp.getCdnurl(session.random().nextInt(resp.getCdnurlCount()));
+        int count = resp.getCdnurlCount();
+        int start = session.random().nextInt(count);
+        for (int i = 0; i < count; i++) {
+            String candidate = resp.getCdnurl((start + i) % count);
+            if (!candidate.contains("audio4-gm-fb")) {
+                return HttpUrl.get(candidate);
+            }
+            LOGGER.warn("getUrl skipped CDN with known issues {}", candidate);
         }
-        return HttpUrl.get(selectedUrl);
+        return HttpUrl.get(resp.getCdnurl(start));
     }
 
     public static @NotNull LoadedStream loadTrack(@NotNull Session session, Metadata.@NotNull Track track, Metadata.@NotNull AudioFile file,
@@ -87,18 +91,12 @@ public final class CdnFeedHelper {
     }
 
     public static @NotNull LoadedStream loadEpisodeExternal(@NotNull Session session, Metadata.@NotNull Episode episode, @Nullable HaltListener haltListener) throws IOException, CdnManager.CdnException {
-        try (Response resp = session.client().newCall(new Request.Builder().head()
-                .url(episode.getExternalUrl()).build()).execute()) {
-
-            if (resp.code() != 200)
-                LOGGER.warn("Couldn't resolve redirect!");
-
-            HttpUrl url = resp.request().url();
-            LOGGER.debug("Fetched external url for {}: {}", Utils.bytesToHex(episode.getGid()), url);
-
-            CdnManager.Streamer streamer = session.cdn().streamExternalEpisode(episode, url, haltListener);
-            return new LoadedStream(episode, streamer, null, new PlayableContentFeeder.Metrics(null, false, -1));
+        HttpUrl url = HttpUrl.get(episode.getExternalUrl());
+        if (LOGGER.isDebugEnabled()) {
+            LOGGER.debug("Using external url for {}: {}", Utils.bytesToHex(episode.getGid()), url);
         }
+        CdnManager.Streamer streamer = session.cdn().streamExternalEpisode(episode, url, haltListener);
+        return new LoadedStream(episode, streamer, null, new PlayableContentFeeder.Metrics(null, false, -1));
     }
 
     public static @NotNull LoadedStream loadEpisode(@NotNull Session session, Metadata.@NotNull Episode episode, @NotNull Metadata.AudioFile file, @NotNull HttpUrl url, @Nullable HaltListener haltListener) throws IOException, CdnManager.CdnException {

@@ -94,8 +94,9 @@ public class PlayerSession implements Closeable, PlayerQueueEntry.Listener {
      * Adds the next content to the queue (considered as preloading).
      */
     private void addNext() {
+        if (closed) return;
         PlayableId playable = listener.nextPlayableDoNotSet();
-        if (playable != null) add(playable, true);
+        if (!closed && playable != null) add(playable, true);
     }
 
     /**
@@ -134,18 +135,27 @@ public class PlayerSession implements Closeable, PlayerQueueEntry.Listener {
 
     @Override
     public void instantReached(@NotNull PlayerQueueEntry entry, int callbackId, int exactTime) {
+        if (closed) return;
         switch (callbackId) {
             case PlayerQueueEntry.INSTANT_PRELOAD:
-                if (entry == queue.head()) executorService.execute(this::addNext);
+                if (entry == queue.head()) executeSafe(this::addNext);
                 break;
             case PlayerQueueEntry.INSTANT_START_NEXT:
-                executorService.execute(() -> advance(Reason.TRACK_DONE));
+                executeSafe(() -> advance(Reason.TRACK_DONE));
                 break;
             case PlayerQueueEntry.INSTANT_END:
                 entry.close();
                 break;
             default:
                 throw new IllegalArgumentException("Unknown callback: " + callbackId);
+        }
+    }
+
+    private void executeSafe(@NotNull Runnable task) {
+        if (closed) return;
+        try {
+            executorService.execute(task);
+        } catch (java.util.concurrent.RejectedExecutionException ignored) {
         }
     }
 
@@ -170,7 +180,7 @@ public class PlayerSession implements Closeable, PlayerQueueEntry.Listener {
                 advance(Reason.TRACK_ERROR);
             } else if (!retried) {
                 PlayerQueueEntry newEntry = entry.retrySelf(false);
-                executorService.execute(() -> {
+                executeSafe(() -> {
                     queue.swap(entry, newEntry);
                     playInternal(newEntry.playable, lastPlayPos, lastPlayReason == null ? Reason.TRACK_ERROR : lastPlayReason);
                 });
@@ -181,7 +191,7 @@ public class PlayerSession implements Closeable, PlayerQueueEntry.Listener {
         } else if (entry == queue.next()) {
             if (!(ex instanceof PlayableContentFeeder.ContentRestrictedException) && !retried) {
                 PlayerQueueEntry newEntry = entry.retrySelf(true);
-                executorService.execute(() -> queue.swap(entry, newEntry));
+                executeSafe(() -> queue.swap(entry, newEntry));
                 return;
             }
         }
@@ -275,8 +285,9 @@ public class PlayerSession implements Closeable, PlayerQueueEntry.Listener {
 
         CrossfadeController.FadeInterval fadeIn;
         if (head.crossfade != null && (fadeIn = head.crossfade.selectFadeIn(reason, customFade)) != null) {
-            head.seek(pos = fadeIn.start());
-        } else {
+            pos = fadeIn.start();
+        }
+        if (pos > 0 || head.hasOutput()) {
             head.seek(pos);
         }
 
@@ -308,13 +319,14 @@ public class PlayerSession implements Closeable, PlayerQueueEntry.Listener {
      * @param pos The time in milliseconds
      */
     public void seekCurrent(int pos) {
-        if (queue.head() == null) return;
+        PlayerQueueEntry head = queue.head();
+        if (head == null) return;
 
         PlayerQueueEntry entry;
         if ((entry = queue.prev()) != null && entry.hasOutput()) queue.remove(entry);
         if ((entry = queue.next()) != null && entry.hasOutput()) queue.remove(entry);
 
-        queue.head().seek(pos);
+        head.seek(pos);
         sink.flush();
     }
 
@@ -328,8 +340,8 @@ public class PlayerSession implements Closeable, PlayerQueueEntry.Listener {
      */
     @Nullable
     public PlayerMetrics currentMetrics() {
-        if (queue.head() == null) return null;
-        else return queue.head().metrics();
+        PlayerQueueEntry head = queue.head();
+        return head == null ? null : head.metrics();
     }
 
     /**
@@ -337,8 +349,8 @@ public class PlayerSession implements Closeable, PlayerQueueEntry.Listener {
      */
     @Nullable
     public MetadataWrapper currentMetadata() {
-        if (queue.head() == null) return null;
-        else return queue.head().metadata();
+        PlayerQueueEntry head = queue.head();
+        return head == null ? null : head.metadata();
     }
 
     /**
@@ -346,8 +358,8 @@ public class PlayerSession implements Closeable, PlayerQueueEntry.Listener {
      * @throws Decoder.CannotGetTimeException If the head is available, but time cannot be retrieved
      */
     public int currentTime() throws Decoder.CannotGetTimeException {
-        if (queue.head() == null) return -1;
-        else return queue.head().getTime();
+        PlayerQueueEntry head = queue.head();
+        return head == null ? -1 : head.getTime();
     }
 
     /**
@@ -355,14 +367,14 @@ public class PlayerSession implements Closeable, PlayerQueueEntry.Listener {
      * @throws Decoder.CannotGetTimeException If the head is available, but time cannot be retrieved
      */
     public int currentSeekTime() throws Decoder.CannotGetTimeException {
-        if (queue.head() == null) return -1;
-        else return queue.head().getSeekTime();
+        PlayerQueueEntry head = queue.head();
+        return head == null ? -1 : head.getSeekTime();
     }
 
     @Nullable
     public String currentPlaybackId() {
-        if (queue.head() == null) return null;
-        else return queue.head().playbackId;
+        PlayerQueueEntry head = queue.head();
+        return head == null ? null : head.playbackId;
     }
 
     @NotNull
@@ -377,6 +389,7 @@ public class PlayerSession implements Closeable, PlayerQueueEntry.Listener {
     public void close() {
         closed = true;
         queue.close();
+        executorService.shutdownNow();
     }
 
     public interface Listener {

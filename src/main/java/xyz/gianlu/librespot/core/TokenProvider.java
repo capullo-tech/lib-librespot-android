@@ -35,46 +35,51 @@ public final class TokenProvider {
     private final static Logger LOGGER = LoggerFactory.getLogger(TokenProvider.class);
     private final static int TOKEN_EXPIRE_THRESHOLD = 10;
     private final Session session;
-    private StoredToken token = null;
+    private final Login5Api login5Api;
+    private volatile StoredToken token = null;
 
     TokenProvider(@NotNull Session session) {
         this.session = session;
+        this.login5Api = new Login5Api(session);
     }
 
     @NotNull
-    public synchronized StoredToken getToken() throws IOException, TokenException {
-        if (this.token != null) {
-            if (this.token.expired()) this.token = null;
-            else return this.token;
+    public StoredToken getToken() throws IOException, TokenException {
+        StoredToken cached = this.token;
+        if (cached != null && !cached.expired()) {
+            return cached;
         }
 
-        LOGGER.debug("Token expired or not suitable, requesting again. {oldToken: {}}", this.token);
+        synchronized (this) {
+            cached = this.token;
+            if (cached != null && !cached.expired()) {
+                return cached;
+            }
+            this.token = null;
 
-        try {
-            Login5Api api = new Login5Api(session);
-            Login5.LoginResponse resp = api.login5(
-                    Login5.LoginRequest.newBuilder()
-                            .setStoredCredential(Credentials.StoredCredential.newBuilder()
-                                    .setUsername(session.username())
-                                    .setData(ByteString.copyFrom(session.apWelcome().getReusableAuthCredentials().toByteArray()))
-                                    .build())
-                            .build()
-            );
-            if (!resp.hasOk()) throw new TokenException(resp.getError().getNumber());
-            Login5.LoginOk okResponse = resp.getOk();
+            LOGGER.debug("Token expired or not suitable, requesting again. {oldToken: {}}", cached);
 
-            JsonObject tokenBuilder = new JsonObject();
-            tokenBuilder.addProperty("accessToken", okResponse.getAccessToken());
-            tokenBuilder.addProperty("expiresIn", okResponse.getAccessTokenExpiresIn());
-            tokenBuilder.addProperty("tokenType", "Bearer");
+            try {
+                Login5.LoginResponse resp = login5Api.login5(
+                        Login5.LoginRequest.newBuilder()
+                                .setStoredCredential(Credentials.StoredCredential.newBuilder()
+                                        .setUsername(session.username())
+                                        .setData(session.apWelcome().getReusableAuthCredentials())
+                                        .build())
+                                .build()
+                );
+                if (!resp.hasOk()) throw new TokenException(resp.getError().getNumber());
+                Login5.LoginOk okResponse = resp.getOk();
 
-            this.token = new StoredToken(tokenBuilder);
+                StoredToken fresh = new StoredToken(okResponse.getAccessToken(), okResponse.getAccessTokenExpiresIn());
+                this.token = fresh;
 
-            LOGGER.debug("Updated token successfully! {newToken: {}}", this.token);
+                LOGGER.debug("Updated token successfully! {newToken: {}}", fresh);
 
-            return this.token;
-        }catch (NoSuchAlgorithmException e) {
-            throw new IOException(e);
+                return fresh;
+            } catch (NoSuchAlgorithmException e) {
+                throw new IOException(e);
+            }
         }
     }
 
@@ -100,15 +105,18 @@ public final class TokenProvider {
         public final int expiresIn;
         public final String accessToken;
         public final long timestamp;
+        private final long expiresAtNanos;
 
-        private StoredToken(@NotNull JsonObject obj) {
-            timestamp = TimeProvider.currentTimeMillis();
-            expiresIn = obj.get("expiresIn").getAsInt();
-            accessToken = obj.get("accessToken").getAsString();
+        private StoredToken(@NotNull String accessToken, int expiresIn) {
+            this.timestamp = TimeProvider.currentTimeMillis();
+            this.expiresIn = expiresIn;
+            this.accessToken = accessToken;
+            this.expiresAtNanos = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(
+                    Math.max(0L, expiresIn - TOKEN_EXPIRE_THRESHOLD));
         }
 
         public boolean expired() {
-            return timestamp + (expiresIn - TOKEN_EXPIRE_THRESHOLD) * 1000L < TimeProvider.currentTimeMillis();
+            return System.nanoTime() - expiresAtNanos >= 0L;
         }
 
         @Override

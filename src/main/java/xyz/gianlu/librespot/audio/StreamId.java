@@ -27,6 +27,8 @@ import xyz.gianlu.librespot.common.Utils;
 public final class StreamId {
     private final ByteString fileId;
     private final ByteString episodeGid;
+    private volatile String cachedFileIdHex;
+    private volatile String cachedEpisodeGidHex;
 
     public StreamId(@NotNull Metadata.AudioFile file) {
         this.fileId = file.getFileId();
@@ -41,7 +43,12 @@ public final class StreamId {
     @NotNull
     public String getFileId() {
         if (fileId == null) throw new IllegalStateException("Not a file!");
-        return Utils.bytesToHex(fileId);
+        String hex = cachedFileIdHex;
+        if (hex == null) {
+            hex = Utils.bytesToHex(fileId);
+            cachedFileIdHex = hex;
+        }
+        return hex;
     }
 
     public boolean isEpisode() {
@@ -51,6 +58,11 @@ public final class StreamId {
     @NotNull
     public String getEpisodeGid() {
         if (episodeGid == null) throw new IllegalStateException("Not an episode!");
-        return Utils.bytesToHex(episodeGid);
+        String hex = cachedEpisodeGidHex;
+        if (hex == null) {
+            hex = Utils.bytesToHex(episodeGid);
+            cachedEpisodeGidHex = hex;
+        }
+        return hex;
     }
 }

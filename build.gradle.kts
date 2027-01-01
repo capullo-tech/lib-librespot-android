@@ -76,11 +76,9 @@ dependencies {
     api(libs.protobuf.javalite)
     api("org.slf4j:slf4j-api:${libs.versions.slf4jHandroid.get()}")
     api(libs.slf4j.handroid)
-    api("org.jetbrains:annotations:23.0.0")
+    compileOnly("org.jetbrains:annotations:23.0.0")
 
     api("com.google.code.gson:gson:2.11.0")
-    api("org.jcraft:jorbis:0.0.17")
-    api("com.badlogicgames.jlayer:jlayer:1.0.2-gdx")
     api("com.squareup.okhttp3:okhttp:4.12.0")
 
     androidTestImplementation("androidx.test.ext:junit:1.2.1")

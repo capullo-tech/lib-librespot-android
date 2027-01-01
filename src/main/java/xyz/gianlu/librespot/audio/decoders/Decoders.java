@@ -31,31 +31,56 @@ import java.util.*;
  * @author devgianlu
  */
 public final class Decoders {
-    private static final Map<SuperAudioFormat, List<Class<? extends Decoder>>> decoders = new EnumMap<>(SuperAudioFormat.class);
+    @FunctionalInterface
+    public interface DecoderFactory {
+        @NotNull Decoder create(@NotNull SeekableInputStream audioIn, float normalizationFactor, int duration)
+                throws IOException, Decoder.DecoderException;
+    }
+
+    private static final class Entry {
+        final Class<? extends Decoder> clazz;
+        final DecoderFactory factory;
+
+        Entry(@NotNull Class<? extends Decoder> clazz, @NotNull DecoderFactory factory) {
+            this.clazz = clazz;
+            this.factory = factory;
+        }
+    }
+
+    private static final Map<SuperAudioFormat, List<Entry>> decoders = new EnumMap<>(SuperAudioFormat.class);
     private static final Logger LOGGER = LoggerFactory.getLogger(Decoders.class);
 
     static {
         if (NativeDecoders.isAvailable()) {
-            registerDecoder(SuperAudioFormat.VORBIS, NativeVorbisDecoder.class);
-            registerDecoder(SuperAudioFormat.MP3, NativeMp3Decoder.class);
-            registerDecoder(SuperAudioFormat.FLAC, NativeFlacDecoder.class);
-            registerDecoder(SuperAudioFormat.AAC, NativeAacDecoder.class);
-            registerDecoder(SuperAudioFormat.EXTENDED_AAC, NativeAacDecoder.class);
+            registerDecoder(SuperAudioFormat.VORBIS, NativeVorbisDecoder.class, NativeVorbisDecoder::new);
+            registerDecoder(SuperAudioFormat.MP3, NativeMp3Decoder.class, NativeMp3Decoder::new);
+            registerDecoder(SuperAudioFormat.FLAC, NativeFlacDecoder.class, NativeFlacDecoder::new);
+            registerDecoder(SuperAudioFormat.AAC, NativeAacDecoder.class, NativeAacDecoder::new);
+            registerDecoder(SuperAudioFormat.EXTENDED_AAC, NativeAacDecoder.class, NativeAacDecoder::new);
         }
-        registerDecoder(SuperAudioFormat.VORBIS, VorbisDecoder.class);
-        registerDecoder(SuperAudioFormat.MP3, Mp3Decoder.class);
     }
 
     private Decoders() {
     }
 
+    private static DecoderFactory reflectiveFactory(@NotNull Class<? extends Decoder> clazz) {
+        return (audioIn, normalizationFactor, duration) -> {
+            try {
+                return clazz.getConstructor(SeekableInputStream.class, float.class, int.class)
+                        .newInstance(audioIn, normalizationFactor, duration);
+            } catch (ReflectiveOperationException ex) {
+                throw new Decoder.DecoderException("Failed initializing Codec instance", ex.getCause() != null ? ex.getCause() : ex);
+            }
+        };
+    }
+
     @NotNull
     public static Iterator<Decoder> initDecoder(@NotNull SuperAudioFormat format, @NotNull SeekableInputStream audioIn, float normalizationFactor, int duration) {
-        List<Class<? extends Decoder>> list = decoders.get(format);
+        List<Entry> list = decoders.get(format);
         if (list == null) list = Collections.emptyList();
 
         int seekZero = audioIn.position();
-        Iterator<Class<? extends Decoder>> iter = list.listIterator();
+        Iterator<Entry> iter = list.listIterator();
         return new Iterator<Decoder>() {
             @Override
             public boolean hasNext() {
@@ -72,10 +97,10 @@ public final class Decoders {
                 }
 
                 try {
-                    Class<? extends Decoder> clazz = iter.next();
-                    return clazz.getConstructor(SeekableInputStream.class, float.class, int.class).newInstance(audioIn, normalizationFactor, duration);
-                } catch (ReflectiveOperationException ex) {
-                    LOGGER.error("Failed initializing Codec instance for {}", format, ex.getCause());
+                    Entry entry = iter.next();
+                    return entry.factory.create(audioIn, normalizationFactor, duration);
+                } catch (IOException | Decoder.DecoderException ex) {
+                    LOGGER.error("Failed initializing Codec instance for {}", format, ex);
                     return null;
                 }
             }
@@ -83,20 +108,24 @@ public final class Decoders {
     }
 
     public static void registerDecoder(@NotNull SuperAudioFormat format, int index, @NotNull Class<? extends Decoder> clazz) {
-        decoders.computeIfAbsent(format, (key) -> new ArrayList<>(5)).add(index, clazz);
+        decoders.computeIfAbsent(format, (key) -> new ArrayList<>(5)).add(index, new Entry(clazz, reflectiveFactory(clazz)));
     }
 
     public static void registerDecoder(@NotNull SuperAudioFormat format, @NotNull Class<? extends Decoder> clazz) {
-        decoders.computeIfAbsent(format, (key) -> new ArrayList<>(5)).add(clazz);
+        decoders.computeIfAbsent(format, (key) -> new ArrayList<>(5)).add(new Entry(clazz, reflectiveFactory(clazz)));
+    }
+
+    public static void registerDecoder(@NotNull SuperAudioFormat format, @NotNull Class<? extends Decoder> clazz, @NotNull DecoderFactory factory) {
+        decoders.computeIfAbsent(format, (key) -> new ArrayList<>(5)).add(new Entry(clazz, factory));
     }
 
     public static void unregisterDecoder(@NotNull Class<? extends Decoder> clazz) {
-        for (List<Class<? extends Decoder>> list : decoders.values())
-            list.remove(clazz);
+        for (List<Entry> list : decoders.values())
+            list.removeIf(e -> e.clazz == clazz);
     }
 
     public static void removeDecoders(@NotNull SuperAudioFormat format) {
-        List<Class<? extends Decoder>> list = decoders.get(format);
+        List<Entry> list = decoders.get(format);
         if (list != null) list.clear();
     }
 }

@@ -65,7 +65,10 @@ class PlayerQueueEntry extends PlayerQueue.Entry implements Closeable, Runnable,
     private final boolean preloaded;
     private final Listener listener;
     private final Object playbackLock = new Object();
-    private final TreeMap<Integer, Integer> notifyInstants = new TreeMap<>(Comparator.comparingInt(o -> o));
+    private final Object instantsLock = new Object();
+    // 3 fixed instant slots (index 0=PRELOAD, 1=START_NEXT, 2=END); Integer.MAX_VALUE = unset
+    private final int[] instantTimes = new int[]{Integer.MAX_VALUE, Integer.MAX_VALUE, Integer.MAX_VALUE};
+    private volatile int earliestInstant = Integer.MAX_VALUE;
     private final AudioSink sink;
     private final Session session;
     CrossfadeController crossfade;
@@ -278,7 +281,14 @@ class PlayerQueueEntry extends PlayerQueue.Entry implements Closeable, Runnable,
             }
         }
 
-        notifyInstants.put(when, callbackId);
+        int slot = callbackId - 1;
+        if (slot < 0 || slot >= instantTimes.length) return;
+        synchronized (instantsLock) {
+            instantTimes[slot] = when;
+            if (when < earliestInstant) {
+                earliestInstant = when;
+            }
+        }
     }
 
     @Override
@@ -303,21 +313,30 @@ class PlayerQueueEntry extends PlayerQueue.Entry implements Closeable, Runnable,
         listener.finishedLoading(this, metadata);
 
         boolean canGetTime = true;
+        MixingLine.MixingOutput toggledOutput = null;
         while (!closed) {
-            if (output == null) {
+            MixingLine.MixingOutput curOut = output;
+            if (curOut == null) {
+                toggledOutput = null;
                 synchronized (playbackLock) {
-                    try {
-                        playbackLock.wait();
-                    } catch (InterruptedException ex) {
-                        break;
+                    while (output == null && !closed) {
+                        try {
+                            playbackLock.wait();
+                        } catch (InterruptedException ex) {
+                            break;
+                        }
                     }
+                    curOut = output;
                 }
 
-                if (output == null) continue;
+                if (curOut == null) continue;
             }
 
             if (closed) break;
-            output.toggle(true, decoder.getAudioFormat());
+            if (toggledOutput != curOut) {
+                curOut.toggle(true, decoder.getAudioFormat());
+                toggledOutput = curOut;
+            }
 
             if (seekTime != -1) {
                 decoder.seek(seekTime);
@@ -327,18 +346,18 @@ class PlayerQueueEntry extends PlayerQueue.Entry implements Closeable, Runnable,
             if (canGetTime) {
                 try {
                     int time = decoder.time();
-                    if (!notifyInstants.isEmpty()) checkInstants(time);
+                    if (time >= earliestInstant) checkInstants(time);
                     if (output == null)
                         continue;
 
-                    output.gain(crossfade.getGain(time));
+                    curOut.gain(crossfade.getGain(time));
                 } catch (Decoder.CannotGetTimeException ex) {
                     canGetTime = false;
                 }
             }
 
             try {
-                if (decoder.writeSomeTo(output) == -1) {
+                if (decoder.writeSomeTo(curOut) == -1) {
                     try {
                         int time = decoder.time();
                         LOGGER.debug("Player time offset is {}. {id: {}}", metadata.duration() - time, playbackId);
@@ -365,11 +384,32 @@ class PlayerQueueEntry extends PlayerQueue.Entry implements Closeable, Runnable,
     }
 
     private void checkInstants(int time) {
-        int key = notifyInstants.firstKey();
-        if (time >= key) {
-            int callbackId = notifyInstants.remove(key);
-            listener.instantReached(this, callbackId, time);
-            if (!notifyInstants.isEmpty()) checkInstants(time);
+        while (true) {
+            int dueCallbackId = -1;
+            int minTime = Integer.MAX_VALUE;
+            synchronized (instantsLock) {
+                int bestIdx = -1;
+                int bestWhen = Integer.MAX_VALUE;
+                for (int i = 0; i < instantTimes.length; i++) {
+                    int t = instantTimes[i];
+                    if (t < bestWhen) {
+                        bestWhen = t;
+                        bestIdx = i;
+                    }
+                }
+                if (bestIdx >= 0 && time >= bestWhen) {
+                    instantTimes[bestIdx] = Integer.MAX_VALUE;
+                    dueCallbackId = bestIdx + 1;
+                    for (int t : instantTimes) {
+                        if (t < minTime) minTime = t;
+                    }
+                    earliestInstant = minTime;
+                } else {
+                    earliestInstant = bestWhen;
+                    return;
+                }
+            }
+            listener.instantReached(this, dueCallbackId, time);
         }
     }
 

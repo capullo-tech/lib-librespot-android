@@ -22,31 +22,33 @@ import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import xyz.gianlu.librespot.common.Utils;
 
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
+import java.util.Locale;
 
 /**
  * @author Gianlu
  */
 public final class ImageId implements SpotifyId {
     public static final String[] IMAGE_SIZES_URLS = new String[]{"image_xlarge_url", "image_large_url", "image_url", "image_small_url"};
-    private static final Pattern PATTERN = Pattern.compile("spotify:image:(.{40})");
+    private static final String URI_PREFIX = "spotify:image:";
     private final String hexId;
 
-    private ImageId(@NotNull String hex) {
-        this.hexId = hex.toLowerCase();
+    private ImageId(@NotNull String hex, boolean alreadyLower) {
+        this.hexId = alreadyLower ? hex : hex.toLowerCase(Locale.ROOT);
     }
 
     @NotNull
     public static ImageId fromUri(@NotNull String uri) {
-        Matcher matcher = PATTERN.matcher(uri);
-        if (matcher.find()) return new ImageId(matcher.group(1));
-        else throw new IllegalArgumentException("Not a Spotify image ID: " + uri);
+        int idx = uri.indexOf(URI_PREFIX);
+        if (idx >= 0 && uri.length() >= idx + URI_PREFIX.length() + 40) {
+            int start = idx + URI_PREFIX.length();
+            return new ImageId(uri.substring(start, start + 40), false);
+        }
+        throw new IllegalArgumentException("Not a Spotify image ID: " + uri);
     }
 
     @NotNull
     public static ImageId fromHex(@NotNull String hex) {
-        return new ImageId(hex);
+        return new ImageId(hex, false);
     }
 
     @Nullable
@@ -57,7 +59,7 @@ public final class ImageId implements SpotifyId {
                 biggest = image;
         }
 
-        return biggest == null ? null : fromHex(Utils.bytesToHex(biggest.getFileId()));
+        return biggest == null ? null : new ImageId(Utils.bytesToHexLower(biggest.getFileId()), true);
     }
 
     public static void putAsMetadata(@NotNull Player.ProvidedTrack.Builder builder, @NotNull Metadata.ImageGroup group) {
@@ -80,17 +82,29 @@ public final class ImageId implements SpotifyId {
                     continue;
             }
 
-            builder.putMetadata(key, fromHex(Utils.bytesToHex(image.getFileId())).toSpotifyUri());
+            builder.putMetadata(key, URI_PREFIX + Utils.bytesToHexLower(image.getFileId()));
         }
     }
 
     @Override
     public @NotNull String toSpotifyUri() {
-        return "spotify:image:" + hexId;
+        return URI_PREFIX + hexId;
     }
 
     @NotNull
     public String hexId() {
         return hexId;
+    }
+
+    @Override
+    public int hashCode() {
+        return hexId.hashCode();
+    }
+
+    @Override
+    public boolean equals(Object o) {
+        if (this == o) return true;
+        if (o == null || getClass() != o.getClass()) return false;
+        return hexId.equals(((ImageId) o).hexId);
     }
 }

@@ -45,48 +45,18 @@ import java.util.*;
  * @author Gianlu
  */
 public final class Utils {
-    private final static char[] hexArray = "0123456789ABCDEF".toCharArray();
-    private static final Logger LOGGER = LoggerFactory.getLogger(Utils.class);
-    private static final String randomString = "abcdefghijklmnopqrstuvwxyz0123456789";
-    private static final String JAVA_UTIL_BASE_64 = "java.util.Base64";
-    private static final String ANDROID_UTIL_BASE_64 = "android.util.Base64";
-
-    private static final Object JAVA_B64_ENCODER;
-    private static final Object JAVA_B64_ENCODER_NOPAD;
-    private static final Object JAVA_B64_DECODER;
-    private static final Method JAVA_B64_ENCODE_METHOD;
-    private static final Method JAVA_B64_DECODE_METHOD;
-    private static final Method ANDROID_B64_ENCODE_METHOD;
-    private static final Method ANDROID_B64_DECODE_METHOD;
+    private static final char[] hexArray = "0123456789ABCDEF".toCharArray();
+    private static final char[] hexArrayLower = "0123456789abcdef".toCharArray();
+    private static final byte[] HEX_DECODE = new byte[128];
 
     static {
-        Object enc = null, encNoPad = null, dec = null;
-        Method jEnc = null, jDec = null, aEnc = null, aDec = null;
-        try {
-            Class<?> clazz = Class.forName(JAVA_UTIL_BASE_64);
-            Class<?> encoderClazz = Class.forName("java.util.Base64$Encoder");
-            Class<?> decoderClazz = Class.forName("java.util.Base64$Decoder");
-            enc = clazz.getDeclaredMethod("getEncoder").invoke(null);
-            encNoPad = encoderClazz.getDeclaredMethod("withoutPadding").invoke(enc);
-            dec = clazz.getDeclaredMethod("getDecoder").invoke(null);
-            jEnc = encoderClazz.getDeclaredMethod("encode", byte[].class);
-            jDec = decoderClazz.getDeclaredMethod("decode", byte[].class);
-        } catch (Throwable ignored) {
-            try {
-                Class<?> clazz = Class.forName(ANDROID_UTIL_BASE_64);
-                aEnc = clazz.getDeclaredMethod("encode", byte[].class, int.class);
-                aDec = clazz.getDeclaredMethod("decode", byte[].class, int.class);
-            } catch (Throwable ignored2) {
-            }
-        }
-        JAVA_B64_ENCODER = enc;
-        JAVA_B64_ENCODER_NOPAD = encNoPad;
-        JAVA_B64_DECODER = dec;
-        JAVA_B64_ENCODE_METHOD = jEnc;
-        JAVA_B64_DECODE_METHOD = jDec;
-        ANDROID_B64_ENCODE_METHOD = aEnc;
-        ANDROID_B64_DECODE_METHOD = aDec;
+        Arrays.fill(HEX_DECODE, (byte) -1);
+        for (int i = '0'; i <= '9'; i++) HEX_DECODE[i] = (byte) (i - '0');
+        for (int i = 'A'; i <= 'F'; i++) HEX_DECODE[i] = (byte) (i - 'A' + 10);
+        for (int i = 'a'; i <= 'f'; i++) HEX_DECODE[i] = (byte) (i - 'a' + 10);
     }
+    private static final Logger LOGGER = LoggerFactory.getLogger(Utils.class);
+    private static final String randomString = "abcdefghijklmnopqrstuvwxyz0123456789";
 
     private Utils() {
     }
@@ -188,33 +158,40 @@ public final class Utils {
 
     @NotNull
     public static String[] split(@NotNull String str, char c) {
-        if (str.isEmpty()) return new String[0];
+        int len = str.length();
+        if (len == 0) return new String[0];
 
-        int size = 1;
-        for (int i = 0; i < str.length(); i++) {
-            if (str.charAt(i) == c) size++;
+        int count = 1;
+        for (int i = 0; i < len; i++) {
+            if (str.charAt(i) == c) count++;
         }
 
-        String tmp = str;
-        String[] split = new String[size];
-        for (int j = size - 1; j >= 0; j--) {
-            int i = tmp.lastIndexOf(c);
-            if (i == -1) {
-                split[j] = tmp;
-            } else {
-                split[j] = tmp.substring(i + 1);
-                tmp = tmp.substring(0, i);
-            }
+        String[] split = new String[count];
+        int part = 0;
+        int start = 0;
+        int idx;
+        while ((idx = str.indexOf(c, start)) != -1) {
+            split[part++] = str.substring(start, idx);
+            start = idx + 1;
         }
-
+        split[part] = str.substring(start);
         return split;
+    }
+
+    private static int hexNibble(char ch) {
+        if (ch < 128) {
+            int v = HEX_DECODE[ch];
+            if (v >= 0) return v;
+        }
+        return Character.digit(ch, 16);
     }
 
     public static byte[] hexToBytes(@NotNull String str) {
         int len = str.length();
-        byte[] data = new byte[len / 2];
-        for (int i = 0; i < len; i += 2)
-            data[i / 2] = (byte) ((Character.digit(str.charAt(i), 16) << 4) + Character.digit(str.charAt(i + 1), 16));
+        byte[] data = new byte[len >>> 1];
+        for (int i = 0, j = 0; i + 1 < len; i += 2, j++) {
+            data[j] = (byte) ((hexNibble(str.charAt(i)) << 4) | hexNibble(str.charAt(i + 1)));
+        }
         return data;
     }
 
@@ -227,14 +204,50 @@ public final class Utils {
 
     @NotNull
     public static byte[] toByteArray(int i) {
-        ByteBuffer buffer = ByteBuffer.allocate(4);
-        buffer.putInt(i);
-        return buffer.array();
+        return new byte[]{
+                (byte) (i >>> 24),
+                (byte) (i >>> 16),
+                (byte) (i >>> 8),
+                (byte) i
+        };
     }
 
     @NotNull
     public static String bytesToHex(@NotNull ByteString bytes) {
-        return bytesToHex(bytes.toByteArray());
+        int len = bytes.size();
+        if (len == 0) return "";
+        char[] hexChars = new char[len << 1];
+        for (int i = 0; i < len; i++) {
+            int v = bytes.byteAt(i) & 0xFF;
+            hexChars[i << 1] = hexArray[v >>> 4];
+            hexChars[(i << 1) | 1] = hexArray[v & 0x0F];
+        }
+        return new String(hexChars);
+    }
+
+    @NotNull
+    public static String bytesToHexLower(@NotNull ByteString bytes) {
+        int len = bytes.size();
+        if (len == 0) return "";
+        char[] hexChars = new char[len << 1];
+        for (int i = 0; i < len; i++) {
+            int v = bytes.byteAt(i) & 0xFF;
+            hexChars[i << 1] = hexArrayLower[v >>> 4];
+            hexChars[(i << 1) | 1] = hexArrayLower[v & 0x0F];
+        }
+        return new String(hexChars);
+    }
+
+    @NotNull
+    public static String bytesToHexLower(byte[] bytes) {
+        if (bytes == null || bytes.length == 0) return "";
+        char[] hexChars = new char[bytes.length << 1];
+        for (int i = 0; i < bytes.length; i++) {
+            int v = bytes[i] & 0xFF;
+            hexChars[i << 1] = hexArrayLower[v >>> 4];
+            hexChars[(i << 1) | 1] = hexArrayLower[v & 0x0F];
+        }
+        return new String(hexChars);
     }
 
     @NotNull
@@ -251,16 +264,16 @@ public final class Utils {
     public static String bytesToHex(byte[] bytes, int offset, int length, boolean trim, int minLength) {
         if (bytes == null) return "";
 
-        int newOffset = 0;
+        int startIdx = 0;
         boolean trimming = trim;
-        char[] hexChars = new char[length * 2];
-        for (int j = offset; j < length; j++) {
-            int v = bytes[j] & 0xFF;
+        char[] hexChars = new char[length << 1];
+        for (int i = 0; i < length; i++) {
+            int v = bytes[offset + i] & 0xFF;
             if (trimming) {
                 if (v == 0) {
-                    newOffset = j + 1;
+                    startIdx = i + 1;
 
-                    if (minLength != -1 && length - newOffset == minLength)
+                    if (minLength != -1 && length - startIdx == minLength)
                         trimming = false;
 
                     continue;
@@ -269,11 +282,11 @@ public final class Utils {
                 }
             }
 
-            hexChars[j * 2] = hexArray[v >>> 4];
-            hexChars[j * 2 + 1] = hexArray[v & 0x0F];
+            hexChars[i << 1] = hexArray[v >>> 4];
+            hexChars[(i << 1) | 1] = hexArray[v & 0x0F];
         }
 
-        return new String(hexChars, newOffset * 2, hexChars.length - newOffset * 2);
+        return new String(hexChars, startIdx << 1, hexChars.length - (startIdx << 1));
     }
 
     @Contract("_, _, !null -> !null")
@@ -351,54 +364,51 @@ public final class Utils {
         return builder.toString();
     }
 
+    private static final boolean HAS_JAVA_BASE64 = android.os.Build.VERSION.SDK_INT >= 26;
+
     @NotNull
     public static String toBase64(@NotNull byte[] bytes, boolean padding) {
-        byte[] encodedBytes;
-        try {
-            if (JAVA_B64_ENCODE_METHOD != null) {
-                encodedBytes = (byte[]) JAVA_B64_ENCODE_METHOD.invoke(
-                        padding ? JAVA_B64_ENCODER : JAVA_B64_ENCODER_NOPAD, (Object) bytes);
-            } else if (ANDROID_B64_ENCODE_METHOD != null) {
-                int flags = 2; // Base64.NO_WRAP
-                if (!padding) flags |= 1; // Base64.NO_PADDING
-                encodedBytes = (byte[]) ANDROID_B64_ENCODE_METHOD.invoke(null, bytes, flags);
-            } else {
-                throw new NoClassDefFoundError("Base64 not available");
-            }
-        } catch (IllegalAccessException | InvocationTargetException ex) {
-            throw new IllegalStateException("Base64 encode failed", ex);
+        if (HAS_JAVA_BASE64) {
+            java.util.Base64.Encoder enc = padding
+                    ? java.util.Base64.getEncoder()
+                    : java.util.Base64.getEncoder().withoutPadding();
+            return enc.encodeToString(bytes);
         }
-
-        return new String(encodedBytes, StandardCharsets.UTF_8);
+        int flags = padding
+                ? android.util.Base64.NO_WRAP
+                : (android.util.Base64.NO_WRAP | android.util.Base64.NO_PADDING);
+        return android.util.Base64.encodeToString(bytes, flags);
     }
 
     @NotNull
     public static String toBase64NoPadding(@NotNull byte[] bytes) {
-        return toBase64(bytes, false);
+        if (HAS_JAVA_BASE64) {
+            return java.util.Base64.getEncoder().withoutPadding().encodeToString(bytes);
+        }
+        return android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP | android.util.Base64.NO_PADDING);
     }
 
     @NotNull
     public static String toBase64(@NotNull byte[] bytes) {
-        return toBase64(bytes, true);
+        if (HAS_JAVA_BASE64) {
+            return java.util.Base64.getEncoder().encodeToString(bytes);
+        }
+        return android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP);
     }
 
     @NotNull
     public static byte[] fromBase64(@NotNull String str) {
-        return fromBase64(str.getBytes(StandardCharsets.UTF_8));
+        if (HAS_JAVA_BASE64) {
+            return java.util.Base64.getDecoder().decode(str);
+        }
+        return android.util.Base64.decode(str, android.util.Base64.DEFAULT);
     }
 
     @NotNull
     public static byte[] fromBase64(@NotNull byte[] bytes) {
-        try {
-            if (JAVA_B64_DECODE_METHOD != null) {
-                return (byte[]) JAVA_B64_DECODE_METHOD.invoke(JAVA_B64_DECODER, (Object) bytes);
-            } else if (ANDROID_B64_DECODE_METHOD != null) {
-                return (byte[]) ANDROID_B64_DECODE_METHOD.invoke(null, bytes, 0);
-            } else {
-                throw new NoClassDefFoundError("Base64 not available");
-            }
-        } catch (IllegalAccessException | InvocationTargetException ex) {
-            throw new IllegalStateException("Base64 decode failed", ex);
+        if (HAS_JAVA_BASE64) {
+            return java.util.Base64.getDecoder().decode(bytes);
         }
+        return android.util.Base64.decode(bytes, android.util.Base64.DEFAULT);
     }
 }

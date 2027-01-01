@@ -27,15 +27,15 @@ import xyz.gianlu.librespot.metadata.PlayableId;
 import xyz.gianlu.librespot.player.PlayerConfiguration;
 import xyz.gianlu.librespot.player.metrics.PlaybackMetrics.Reason;
 
-import java.util.HashMap;
+import java.util.EnumMap;
 import java.util.Map;
 
 public class CrossfadeController {
     private static final Logger LOGGER = LoggerFactory.getLogger(CrossfadeController.class);
     private final String playbackId;
     private final int trackDuration;
-    private final Map<Reason, FadeInterval> fadeOutMap = new HashMap<>(8);
-    private final Map<Reason, FadeInterval> fadeInMap = new HashMap<>(8);
+    private final Map<Reason, FadeInterval> fadeOutMap = new EnumMap<>(Reason.class);
+    private final Map<Reason, FadeInterval> fadeInMap = new EnumMap<>(Reason.class);
     private final int defaultFadeDuration;
     private final PlayableId fadeOutPlayable;
     private FadeInterval fadeIn = null;
@@ -67,48 +67,74 @@ public class CrossfadeController {
         return curve.getAsJsonArray("fade_curve");
     }
 
+    private static int parseIntOrDefault(@NotNull Map<String, String> metadata, @NotNull String key, int def) {
+        String val = metadata.get(key);
+        return val == null ? def : Integer.parseInt(val);
+    }
+
+    @Nullable
+    private static JsonArray parseCurvesOrNull(@NotNull Map<String, String> metadata, @NotNull String key) {
+        String raw = metadata.get(key);
+        if (raw == null || raw.length() <= 2) return null;
+        JsonArray arr = JsonParser.parseString(raw).getAsJsonArray();
+        if (arr.size() > 1) throw new UnsupportedOperationException(arr.toString());
+        return arr.isEmpty() ? null : arr;
+    }
+
     private void populateFadeIn(@NotNull Map<String, String> metadata) {
-        int fadeInDuration = Integer.parseInt(metadata.getOrDefault("audio.fade_in_duration", "-1"));
-        int fadeInStartTime = Integer.parseInt(metadata.getOrDefault("audio.fade_in_start_time", "-1"));
-        JsonArray fadeInCurves = JsonParser.parseString(metadata.getOrDefault("audio.fade_in_curves", "[]")).getAsJsonArray();
-        if (fadeInCurves.size() > 1) throw new UnsupportedOperationException(fadeInCurves.toString());
+        if (metadata.isEmpty()) {
+            if (defaultFadeDuration > 0)
+                fadeInMap.put(Reason.TRACK_DONE, new FadeInterval(0, defaultFadeDuration, LinearIncreasingInterpolator.INSTANCE));
+            return;
+        }
 
-        if (fadeInDuration != 0 && fadeInCurves.size() > 0)
+        int fadeInDuration = parseIntOrDefault(metadata, "audio.fade_in_duration", -1);
+        JsonArray fadeInCurves = parseCurvesOrNull(metadata, "audio.fade_in_curves");
+
+        if (fadeInDuration != 0 && fadeInCurves != null) {
+            int fadeInStartTime = parseIntOrDefault(metadata, "audio.fade_in_start_time", -1);
             fadeInMap.put(Reason.TRACK_DONE, new FadeInterval(fadeInStartTime, fadeInDuration, LookupInterpolator.fromJson(getFadeCurve(fadeInCurves))));
-        else if (defaultFadeDuration > 0)
-            fadeInMap.put(Reason.TRACK_DONE, new FadeInterval(0, defaultFadeDuration, new LinearIncreasingInterpolator()));
+        } else if (defaultFadeDuration > 0) {
+            fadeInMap.put(Reason.TRACK_DONE, new FadeInterval(0, defaultFadeDuration, LinearIncreasingInterpolator.INSTANCE));
+        }
 
+        int fwdFadeInDuration = parseIntOrDefault(metadata, "audio.fwdbtn.fade_in_duration", -1);
+        if (fwdFadeInDuration > 0) {
+            int fwdFadeInStartTime = parseIntOrDefault(metadata, "audio.fwdbtn.fade_in_start_time", -1);
+            fadeInMap.put(Reason.FORWARD_BTN, new FadeInterval(fwdFadeInStartTime, fwdFadeInDuration, LinearIncreasingInterpolator.INSTANCE));
+        }
 
-        int fwdFadeInStartTime = Integer.parseInt(metadata.getOrDefault("audio.fwdbtn.fade_in_start_time", "-1"));
-        int fwdFadeInDuration = Integer.parseInt(metadata.getOrDefault("audio.fwdbtn.fade_in_duration", "-1"));
-        if (fwdFadeInDuration > 0)
-            fadeInMap.put(Reason.FORWARD_BTN, new FadeInterval(fwdFadeInStartTime, fwdFadeInDuration, new LinearIncreasingInterpolator()));
-
-        int backFadeInStartTime = Integer.parseInt(metadata.getOrDefault("audio.backbtn.fade_in_start_time", "-1"));
-        int backFadeInDuration = Integer.parseInt(metadata.getOrDefault("audio.backbtn.fade_in_duration", "-1"));
-        if (backFadeInDuration > 0)
-            fadeInMap.put(Reason.BACK_BTN, new FadeInterval(backFadeInStartTime, backFadeInDuration, new LinearIncreasingInterpolator()));
+        int backFadeInDuration = parseIntOrDefault(metadata, "audio.backbtn.fade_in_duration", -1);
+        if (backFadeInDuration > 0) {
+            int backFadeInStartTime = parseIntOrDefault(metadata, "audio.backbtn.fade_in_start_time", -1);
+            fadeInMap.put(Reason.BACK_BTN, new FadeInterval(backFadeInStartTime, backFadeInDuration, LinearIncreasingInterpolator.INSTANCE));
+        }
     }
 
     private void populateFadeOut(@NotNull Map<String, String> metadata) {
-        int fadeOutDuration = Integer.parseInt(metadata.getOrDefault("audio.fade_out_duration", "-1"));
-        int fadeOutStartTime = Integer.parseInt(metadata.getOrDefault("audio.fade_out_start_time", "-1"));
-        JsonArray fadeOutCurves = JsonParser.parseString(metadata.getOrDefault("audio.fade_out_curves", "[]")).getAsJsonArray();
-        if (fadeOutCurves.size() > 1) throw new UnsupportedOperationException(fadeOutCurves.toString());
+        if (metadata.isEmpty()) {
+            if (defaultFadeDuration > 0)
+                fadeOutMap.put(Reason.TRACK_DONE, new FadeInterval(trackDuration - defaultFadeDuration, defaultFadeDuration, LinearDecreasingInterpolator.INSTANCE));
+            return;
+        }
 
-        if (fadeOutDuration != 0 && fadeOutCurves.size() > 0)
+        int fadeOutDuration = parseIntOrDefault(metadata, "audio.fade_out_duration", -1);
+        JsonArray fadeOutCurves = parseCurvesOrNull(metadata, "audio.fade_out_curves");
+
+        if (fadeOutDuration != 0 && fadeOutCurves != null) {
+            int fadeOutStartTime = parseIntOrDefault(metadata, "audio.fade_out_start_time", -1);
             fadeOutMap.put(Reason.TRACK_DONE, new FadeInterval(fadeOutStartTime, fadeOutDuration, LookupInterpolator.fromJson(getFadeCurve(fadeOutCurves))));
-        else if (defaultFadeDuration > 0)
-            fadeOutMap.put(Reason.TRACK_DONE, new FadeInterval(trackDuration - defaultFadeDuration, defaultFadeDuration, new LinearDecreasingInterpolator()));
+        } else if (defaultFadeDuration > 0) {
+            fadeOutMap.put(Reason.TRACK_DONE, new FadeInterval(trackDuration - defaultFadeDuration, defaultFadeDuration, LinearDecreasingInterpolator.INSTANCE));
+        }
 
-
-        int backFadeOutDuration = Integer.parseInt(metadata.getOrDefault("audio.backbtn.fade_out_duration", "-1"));
+        int backFadeOutDuration = parseIntOrDefault(metadata, "audio.backbtn.fade_out_duration", -1);
         if (backFadeOutDuration > 0)
-            fadeOutMap.put(Reason.BACK_BTN, new PartialFadeInterval(backFadeOutDuration, new LinearDecreasingInterpolator()));
+            fadeOutMap.put(Reason.BACK_BTN, new PartialFadeInterval(backFadeOutDuration, LinearDecreasingInterpolator.INSTANCE));
 
-        int fwdFadeOutDuration = Integer.parseInt(metadata.getOrDefault("audio.fwdbtn.fade_out_duration", "-1"));
+        int fwdFadeOutDuration = parseIntOrDefault(metadata, "audio.fwdbtn.fade_out_duration", -1);
         if (fwdFadeOutDuration > 0)
-            fadeOutMap.put(Reason.FORWARD_BTN, new PartialFadeInterval(fwdFadeOutDuration, new LinearDecreasingInterpolator()));
+            fadeOutMap.put(Reason.FORWARD_BTN, new PartialFadeInterval(fwdFadeOutDuration, LinearDecreasingInterpolator.INSTANCE));
     }
 
     /**

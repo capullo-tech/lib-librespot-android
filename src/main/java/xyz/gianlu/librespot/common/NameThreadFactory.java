@@ -30,8 +30,7 @@ public final class NameThreadFactory implements ThreadFactory {
 
     public NameThreadFactory(@NotNull Function<Runnable, String> nameProvider) {
         this.nameProvider = nameProvider;
-        SecurityManager s = System.getSecurityManager();
-        group = (s != null) ? s.getThreadGroup() : Thread.currentThread().getThreadGroup();
+        this.group = Thread.currentThread().getThreadGroup();
     }
 
     @Override

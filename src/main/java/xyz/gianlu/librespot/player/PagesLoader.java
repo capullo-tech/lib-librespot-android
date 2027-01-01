@@ -33,6 +33,7 @@ import xyz.gianlu.librespot.metadata.PlayableId;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.Reader;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -70,49 +71,46 @@ public final class PagesLoader {
         return loader;
     }
 
-    private static void sanitizeTracks(List<ContextTrack> tracks, String uriPrefix) {
+    private static boolean sanitizeTracks(List<ContextTrack> tracks, String uriPrefix) {
+        boolean modified = false;
         for (int i = 0; i < tracks.size(); i++) {
-            ContextTrack.Builder builder = tracks.get(i).toBuilder();
-            if ((builder.hasUri() && !builder.getUri().isEmpty()) || !builder.hasGid()) continue;
+            ContextTrack track = tracks.get(i);
+            if ((track.hasUri() && !track.getUri().isEmpty()) || !track.hasGid()) continue;
 
-            builder.setUri(uriPrefix + new String(PlayableId.BASE62.encode(builder.getGid().toByteArray(), 22)));
+            ContextTrack.Builder builder = track.toBuilder();
+            builder.setUri(uriPrefix + new String(PlayableId.BASE62.encode(track.getGid().toByteArray(), 22), StandardCharsets.US_ASCII));
             tracks.set(i, builder.build());
+            modified = true;
         }
+        return modified;
+    }
+
+    private static boolean needsSanitization(List<ContextTrack> tracks) {
+        for (int i = 0; i < tracks.size(); i++) {
+            ContextTrack track = tracks.get(i);
+            if ((!track.hasUri() || track.getUri().isEmpty()) && track.hasGid()) return true;
+        }
+        return false;
     }
 
     @NotNull
     private List<ContextTrack> fetchTracks(@NotNull String url) throws IOException {
-        MercuryClient.Response resp = session.mercury().sendSync(RawMercuryRequest.newBuilder()
-                .setUri(url).setMethod("GET").build());
+        MercuryClient.Response resp = session.mercury().sendSync(RawMercuryRequest.get(url));
 
-        try (Reader reader = new InputStreamReader(resp.payload.stream())) {
+        try (Reader reader = new InputStreamReader(resp.payload.stream(), StandardCharsets.UTF_8)) {
             JsonObject obj = JsonParser.parseReader(reader).getAsJsonObject();
             return ProtoUtils.jsonToContextTracks(obj.getAsJsonArray("tracks"));
         }
     }
 
-    @NotNull
-    private List<ContextTrack> resolvePage(@NotNull ContextPage page) throws IOException {
-        if (page.getTracksCount() > 0) {
-            return page.getTracksList();
-        } else {
-            if (page.hasPageUrl()) {
-                return fetchTracks(page.getPageUrl());
-            } else if (page.hasLoading() && page.getLoading()) {
-                throw new UnsupportedOperationException("What does loading even mean?");
-            } else {
-                throw new IllegalStateException("Cannot load page, not enough information!");
-            }
-        }
-    }
-
-    @NotNull
-    private List<ContextTrack> getPage(int index) throws IOException, IllegalStateException, MercuryClient.MercuryException {
+    @Nullable
+    private List<ContextTrack> loadPage(int index) throws IOException, MercuryClient.MercuryException {
         if (index == -1) throw new IllegalStateException("You must call nextPage() first!");
 
         if (index == 0 && pages.isEmpty() && resolveUrl != null) {
             ResolvedContextWrapper rcw = session.mercury().sendSync(MercuryRequests.resolveContext(resolveUrl));
-            zeroPageContextDescription = (rcw.metadata() != null && rcw.metadata().has("context_description")) ? rcw.metadata().get("context_description").getAsString() : null;
+            JsonObject meta = rcw.metadata();
+            zeroPageContextDescription = (meta != null && meta.has("context_description")) ? meta.get("context_description").getAsString() : null;
             pages.addAll(rcw.pages());
         }
 
@@ -120,14 +118,24 @@ public final class PagesLoader {
 
         if (index < pages.size()) {
             ContextPage page = pages.get(index);
-            List<ContextTrack> tracks = resolvePage(page);
-            pages.set(index, page.toBuilder().clearPageUrl().clearTracks().addAllTracks(tracks).build());
-            return tracks;
+            if (page.getTracksCount() > 0) {
+                return page.getTracksList();
+            }
+            if (page.hasPageUrl()) {
+                List<ContextTrack> tracks = fetchTracks(page.getPageUrl());
+                pages.set(index, page.toBuilder().clearPageUrl().clearTracks().addAllTracks(tracks).build());
+                return tracks;
+            } else if (page.hasLoading() && page.getLoading()) {
+                throw new UnsupportedOperationException("What does loading even mean?");
+            } else {
+                return null;
+            }
         } else {
             if (index > pages.size()) throw new IndexOutOfBoundsException();
+            if (index == 0) return null;
 
             ContextPage prev = pages.get(index - 1);
-            if (!prev.hasNextPageUrl()) throw new IllegalStateException();
+            if (!prev.hasNextPageUrl()) return null;
 
             String nextPageUrl = prev.getNextPageUrl();
             pages.set(index - 1, prev.toBuilder().clearNextPageUrl().build());
@@ -142,6 +150,13 @@ public final class PagesLoader {
     }
 
     @NotNull
+    private List<ContextTrack> getPage(int index) throws IOException, IllegalStateException, MercuryClient.MercuryException {
+        List<ContextTrack> tracks = loadPage(index);
+        if (tracks == null) throw new IllegalStateException("Cannot load page, not enough information!");
+        return tracks;
+    }
+
+    @NotNull
     public List<ContextTrack> currentPage() throws IOException, MercuryClient.MercuryException {
         return getPage(currentPage);
     }
@@ -152,27 +167,37 @@ public final class PagesLoader {
     }
 
     public boolean nextPage() throws IOException, MercuryClient.MercuryException {
-        try {
-            getPage(currentPage + 1);
+        if (loadPage(currentPage + 1) != null) {
             currentPage++;
             return true;
-        } catch (IllegalStateException ex) {
-            return false;
         }
+        return false;
     }
 
     void putFirstPages(@NotNull List<ContextPage> pages, String contextUri) {
         if (currentPage != -1 || !this.pages.isEmpty()) throw new IllegalStateException();
+        String uriPrefix = contextUri == null ? null : PlayableId.inferUriPrefix(contextUri);
         for (ContextPage page : pages) {
-            List<ContextTrack> tracks = new ArrayList<>(page.getTracksList());
-            sanitizeTracks(tracks, contextUri == null ? null : PlayableId.inferUriPrefix(contextUri));
-            this.pages.add(page.toBuilder().clearTracks().addAllTracks(tracks).build());
+            List<ContextTrack> pageTracks = page.getTracksList();
+            if (needsSanitization(pageTracks)) {
+                List<ContextTrack> tracks = new ArrayList<>(pageTracks);
+                sanitizeTracks(tracks, uriPrefix);
+                this.pages.add(page.toBuilder().clearTracks().addAllTracks(tracks).build());
+            } else {
+                this.pages.add(page);
+            }
         }
     }
 
     void putFirstPage(@NotNull List<ContextTrack> tracks, String contextUri) {
         if (currentPage != -1 || !pages.isEmpty()) throw new IllegalStateException();
-        sanitizeTracks(tracks, contextUri == null ? null : PlayableId.inferUriPrefix(contextUri));
-        pages.add(ContextPage.newBuilder().addAllTracks(tracks).build());
+        String uriPrefix = contextUri == null ? null : PlayableId.inferUriPrefix(contextUri);
+        if (needsSanitization(tracks)) {
+            List<ContextTrack> copy = new ArrayList<>(tracks);
+            sanitizeTracks(copy, uriPrefix);
+            pages.add(ContextPage.newBuilder().addAllTracks(copy).build());
+        } else {
+            pages.add(ContextPage.newBuilder().addAllTracks(tracks).build());
+        }
     }
 }

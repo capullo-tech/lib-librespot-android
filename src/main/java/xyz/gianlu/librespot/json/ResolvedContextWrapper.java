@@ -28,6 +28,7 @@ import java.util.List;
  * @author devgianlu
  */
 public final class ResolvedContextWrapper extends JsonWrapper {
+    private List<ContextPageOuterClass.ContextPage> cachedPages;
 
     public ResolvedContextWrapper(@NotNull JsonObject obj) {
         super(obj);
@@ -35,7 +36,12 @@ public final class ResolvedContextWrapper extends JsonWrapper {
 
     @NotNull
     public List<ContextPageOuterClass.ContextPage> pages() {
-        return ProtoUtils.jsonToContextPages(obj.getAsJsonArray("pages"));
+        List<ContextPageOuterClass.ContextPage> p = cachedPages;
+        if (p == null) {
+            p = ProtoUtils.jsonToContextPages(obj.getAsJsonArray("pages"));
+            cachedPages = p;
+        }
+        return p;
     }
 
     @Nullable

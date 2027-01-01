@@ -27,14 +27,17 @@ class GainAwareCircularBuffer extends CircularBuffer {
     private static void writeToArray(int val, byte[] b, int dest) {
         if (val > 32767) val = 32767;
         else if (val < -32768) val = -32768;
-        else if (val < 0) val |= 32768;
 
         b[dest] = (byte) val;
         b[dest + 1] = (byte) (val >>> 8);
     }
 
     void readGain(byte[] b, int off, int len, float gain) {
-        if (closed) return;
+        if (closed || len <= 0) return;
+        if (gain == 1.0f) {
+            read(b, off, len);
+            return;
+        }
 
         lock.lock();
 
@@ -44,8 +47,8 @@ class GainAwareCircularBuffer extends CircularBuffer {
 
             int dest = off;
             for (int i = 0; i < len; i += 2, dest += 2) {
-                int val = (short) ((readInternal() & 0xFF) | ((readInternal() & 0xFF) << 8));
-                val *= gain;
+                int val = (short) (readInternal() | (readInternal() << 8));
+                val = (int) (val * gain);
                 writeToArray(val, b, dest);
             }
 
@@ -57,7 +60,10 @@ class GainAwareCircularBuffer extends CircularBuffer {
     }
 
     void readMergeGain(byte[] b, int off, int len, float gg, float fg, float sg) {
-        if (closed) return;
+        if (closed || len <= 0) return;
+
+        final float effFg = gg * fg;
+        final float effSg = gg * sg;
 
         lock.lock();
 
@@ -67,14 +73,9 @@ class GainAwareCircularBuffer extends CircularBuffer {
 
             int dest = off;
             for (int i = 0; i < len; i += 2, dest += 2) {
-                short first = (short) ((b[dest] & 0xFF) | ((b[dest + 1] & 0xFF) << 8));
-                first *= fg;
-
-                short second = (short) ((readInternal() & 0xFF) | ((readInternal() & 0xFF) << 8));
-                second *= sg;
-
-                int result = first + second;
-                result *= gg;
+                int first = (short) ((b[dest] & 0xFF) | ((b[dest + 1] & 0xFF) << 8));
+                int second = (short) (readInternal() | (readInternal() << 8));
+                int result = (int) (first * effFg + second * effSg);
                 writeToArray(result, b, dest);
             }
 

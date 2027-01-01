@@ -40,6 +40,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import xyz.gianlu.librespot.audio.MetadataWrapper;
 import xyz.gianlu.librespot.common.FisherYatesShuffle;
+import xyz.gianlu.librespot.common.NameThreadFactory;
 import xyz.gianlu.librespot.common.ProtoUtils;
 import xyz.gianlu.librespot.common.Utils;
 import xyz.gianlu.librespot.core.Session;
@@ -56,6 +57,7 @@ import xyz.gianlu.librespot.player.state.RestrictionsManager.Action;
 
 import java.io.Closeable;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.util.*;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -68,11 +70,12 @@ import java.util.function.Function;
  */
 public class StateWrapper implements DeviceStateHandler.Listener, DealerClient.MessageListener, Closeable {
     private static final Logger LOGGER = LoggerFactory.getLogger(StateWrapper.class);
+    private static final MediaType JSON_MEDIA_TYPE = MediaType.get("application/json");
 
     private final PlayerState.Builder state;
     private final Session session;
     private final Player player;
-    private final ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
+    private final ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor(new NameThreadFactory((r) -> "state-wrapper-scheduler-" + r.hashCode()));
     private final DeviceStateHandler device;
     private AbsSpotifyContext context;
     private PagesLoader pages;
@@ -109,7 +112,7 @@ public class StateWrapper implements DeviceStateHandler.Listener, DealerClient.M
         byte[] bytes = new byte[16];
         random.nextBytes(bytes);
         bytes[0] = 1;
-        return Utils.bytesToHex(bytes).toLowerCase();
+        return Utils.bytesToHexLower(bytes);
     }
 
     @NotNull
@@ -242,7 +245,7 @@ public class StateWrapper implements DeviceStateHandler.Listener, DealerClient.M
 
         if (!willRequest) return;
         JsonObject obj = ProtoUtils.craftContextStateCombo(state, tracksKeeper.tracks);
-        try (Response resp = session.api().send("POST", HttpUrl.get(url).encodedPath(), null, RequestBody.create(obj.toString(), MediaType.get("application/json")))) {
+        try (Response resp = session.api().send("POST", HttpUrl.get(url).encodedPath(), null, RequestBody.create(obj.toString(), JSON_MEDIA_TYPE))) {
             ResponseBody body = resp.body();
             if (resp.code() != 200) {
                 LOGGER.warn("Failed loading cuepoints! {code: {}, msg: {}, body: {}}", resp.code(), resp.message(), body == null ? null : body.string());
@@ -319,8 +322,9 @@ public class StateWrapper implements DeviceStateHandler.Listener, DealerClient.M
         else
             context.restrictions.allow(Action.SKIP_NEXT);
 
-        state.setRestrictions(context.restrictions.toProto());
-        state.setContextRestrictions(context.restrictions.toProto());
+        Restrictions restrictions = context.restrictions.toProto();
+        state.setRestrictions(restrictions);
+        state.setContextRestrictions(restrictions);
     }
 
     synchronized void updated() {
@@ -351,7 +355,13 @@ public class StateWrapper implements DeviceStateHandler.Listener, DealerClient.M
     @Override
     public synchronized void volumeChanged() {
         if (volumeChangedFuture != null) volumeChangedFuture.cancel(false);
-        volumeChangedFuture = scheduler.schedule(() -> device.updateState(Connect.PutStateReason.VOLUME_CHANGED, player.time(), state.build()), 500, TimeUnit.MILLISECONDS);
+        volumeChangedFuture = scheduler.schedule(() -> {
+            PlayerState snapshot;
+            synchronized (StateWrapper.this) {
+                snapshot = state.build();
+            }
+            device.updateState(Connect.PutStateReason.VOLUME_CHANGED, player.time(), snapshot);
+        }, 500, TimeUnit.MILLISECONDS);
     }
 
     @Override
@@ -670,85 +680,58 @@ public class StateWrapper implements DeviceStateHandler.Listener, DealerClient.M
         if (tk == null) return Optional.empty();
 
         synchronized (tk) {
-            ContextTrack current = getCurrentTrack();
-            if (current != null && id.matches(current))
-                return Optional.of(current.getMetadataMap());
+            int currIdx = tk.getCurrentTrackIndex();
+            int size = tk.tracks.size();
+            if (currIdx >= 0 && currIdx < size) {
+                ContextTrack current = tk.tracks.get(currIdx);
+                if (id.matches(current))
+                    return Optional.of(current.getMetadataMap());
+            }
 
-            int index = PlayableId.indexOfTrack(tk.tracks, id);
-            if (index != -1)
-                return Optional.of(tk.tracks.get(index).getMetadataMap());
+            ContextTrack queuedNext = tk.queue.peek();
+            if (queuedNext != null && id.matches(queuedNext))
+                return Optional.of(queuedNext.getMetadataMap());
 
-            index = PlayableId.indexOfTrack(tk.queue, id);
+            int nextIdx = currIdx + 1;
+            if (nextIdx >= 0 && nextIdx < size) {
+                ContextTrack nextTrack = tk.tracks.get(nextIdx);
+                if (id.matches(nextTrack))
+                    return Optional.of(nextTrack.getMetadataMap());
+            }
+
+            int index = PlayableId.indexOfTrack(tk.queue, id);
             if (index != -1)
                 return Optional.of(tk.queue.get(index).getMetadataMap());
+
+            index = PlayableId.indexOfTrack(tk.tracks, id);
+            if (index != -1)
+                return Optional.of(tk.tracks.get(index).getMetadataMap());
 
             return Optional.empty();
         }
     }
 
-    /**
-     * Performs the given add operation. This also makes sure that {@link TracksKeeper#tracks} is in a non-shuffled state,
-     * even if {@link StateWrapper#isShufflingContext()} may return {@code true}. Context will be therefore reshuffled.
-     */
-    private synchronized void performAdd(@NotNull Playlist4ApiProto.Add add) {
-        boolean wasShuffled = false;
-        if (isShufflingContext()) {
-            wasShuffled = true;
-            tracksKeeper.toggleShuffle(false);
-        }
-
-        try {
-            if (add.hasAddFirst() && add.getAddFirst())
-                tracksKeeper.addToTracks(0, add.getItemsList());
-            else if (add.hasAddLast() && add.getAddLast())
-                tracksKeeper.addToTracks(tracksKeeper.length(), add.getItemsList());
-            else if (add.hasFromIndex())
-                tracksKeeper.addToTracks(add.getFromIndex(), add.getItemsList());
-            else
-                throw new IllegalArgumentException(add.toString());
-        } finally {
-            if (wasShuffled) tracksKeeper.toggleShuffle(true);
-        }
+    private void performAddUnlocked(@NotNull Playlist4ApiProto.Add add) {
+        if (add.hasAddFirst() && add.getAddFirst())
+            tracksKeeper.addToTracks(0, add.getItemsList());
+        else if (add.hasAddLast() && add.getAddLast())
+            tracksKeeper.addToTracks(tracksKeeper.length(), add.getItemsList());
+        else if (add.hasFromIndex())
+            tracksKeeper.addToTracks(add.getFromIndex(), add.getItemsList());
+        else
+            throw new IllegalArgumentException(add.toString());
     }
 
-    /**
-     * Performs the given remove operation. This also makes sure that {@link TracksKeeper#tracks} is in a non-shuffled state,
-     * even if {@link StateWrapper#isShufflingContext()} may return {@code true}. Context will be therefore reshuffled.
-     */
-    private synchronized void performRemove(@NotNull Playlist4ApiProto.Rem rem) {
-        boolean wasShuffled = false;
-        if (isShufflingContext()) {
-            wasShuffled = true;
-            tracksKeeper.toggleShuffle(false);
-        }
-
-        try {
-            if (rem.hasFromIndex() && rem.hasLength()) tracksKeeper.removeTracks(rem.getFromIndex(), rem.getLength());
-            else throw new IllegalArgumentException(rem.toString());
-        } finally {
-            if (wasShuffled) tracksKeeper.toggleShuffle(true);
-        }
+    private void performRemoveUnlocked(@NotNull Playlist4ApiProto.Rem rem) {
+        if (rem.hasFromIndex() && rem.hasLength()) tracksKeeper.removeTracks(rem.getFromIndex(), rem.getLength());
+        else throw new IllegalArgumentException(rem.toString());
     }
 
-    /**
-     * Performs the given move operation. This also makes sure that {@link TracksKeeper#tracks} is in a non-shuffled state,
-     * even if {@link StateWrapper#isShufflingContext()} may return {@code true}. Context will be therefore reshuffled.
-     */
-    private synchronized void performMove(@NotNull Playlist4ApiProto.Mov mov) {
-        boolean wasShuffled = false;
-        if (isShufflingContext()) {
-            wasShuffled = true;
-            tracksKeeper.toggleShuffle(false);
-        }
-
-        try {
-            if (mov.hasFromIndex() && mov.hasToIndex() && mov.hasLength())
-                tracksKeeper.moveTracks(mov.getFromIndex(), mov.getToIndex(), mov.getLength());
-            else
-                throw new IllegalArgumentException(mov.toString());
-        } finally {
-            if (wasShuffled) tracksKeeper.toggleShuffle(true);
-        }
+    private void performMoveUnlocked(@NotNull Playlist4ApiProto.Mov mov) {
+        if (mov.hasFromIndex() && mov.hasToIndex() && mov.hasLength())
+            tracksKeeper.moveTracks(mov.getFromIndex(), mov.getToIndex(), mov.getLength());
+        else
+            throw new IllegalArgumentException(mov.toString());
     }
 
     @Override
@@ -757,25 +740,36 @@ public class StateWrapper implements DeviceStateHandler.Listener, DealerClient.M
             PlaylistModificationInfo mod = PlaylistModificationInfo.parseFrom(payload);
             String modUri = mod.getUri().toStringUtf8();
             if (context != null && Objects.equals(modUri, context.uri())) {
-                for (Playlist4ApiProto.Op op : mod.getOpsList()) {
-                    switch (op.getKind()) {
-                        case ADD:
-                            performAdd(op.getAdd());
-                            break;
-                        case REM:
-                            performRemove(op.getRem());
-                            break;
-                        case MOV:
-                            performMove(op.getMov());
-                            break;
-                        case UPDATE_ITEM_ATTRIBUTES:
-                        case UPDATE_LIST_ATTRIBUTES:
-                            LOGGER.warn("Unsupported operation: " + op);
-                            break;
-                        default:
-                        case KIND_UNKNOWN:
-                            LOGGER.warn("Received unknown op: " + op.getKind());
-                            break;
+                synchronized (this) {
+                    boolean wasShuffled = false;
+                    if (isShufflingContext()) {
+                        wasShuffled = true;
+                        tracksKeeper.toggleShuffle(false);
+                    }
+                    try {
+                        for (Playlist4ApiProto.Op op : mod.getOpsList()) {
+                            switch (op.getKind()) {
+                                case ADD:
+                                    performAddUnlocked(op.getAdd());
+                                    break;
+                                case REM:
+                                    performRemoveUnlocked(op.getRem());
+                                    break;
+                                case MOV:
+                                    performMoveUnlocked(op.getMov());
+                                    break;
+                                case UPDATE_ITEM_ATTRIBUTES:
+                                case UPDATE_LIST_ATTRIBUTES:
+                                    LOGGER.warn("Unsupported operation: {}", op);
+                                    break;
+                                default:
+                                case KIND_UNKNOWN:
+                                    LOGGER.warn("Received unknown op: {}", op.getKind());
+                                    break;
+                            }
+                        }
+                    } finally {
+                        if (wasShuffled) tracksKeeper.toggleShuffle(true);
                     }
                 }
 
@@ -783,8 +777,9 @@ public class StateWrapper implements DeviceStateHandler.Listener, DealerClient.M
                 updated();
             } else if (context != null && AbsSpotifyContext.isCollection(session, modUri)) {
                 for (Playlist4ApiProto.Op op : mod.getOpsList()) {
-                    List<String> uris = new ArrayList<>();
-                    for (Playlist4ApiProto.Item item : op.getAdd().getItemsList())
+                    List<Playlist4ApiProto.Item> items = op.getAdd().getItemsList();
+                    List<String> uris = new ArrayList<>(items.size());
+                    for (Playlist4ApiProto.Item item : items)
                         uris.add(item.getUri());
 
                     if (op.getKind() == Playlist4ApiProto.Op.Kind.ADD)
@@ -800,7 +795,7 @@ public class StateWrapper implements DeviceStateHandler.Listener, DealerClient.M
             List<String> added = null;
             List<String> removed = null;
 
-            JsonArray items = JsonParser.parseString(new String(payload)).getAsJsonObject().getAsJsonArray("items");
+            JsonArray items = JsonParser.parseString(new String(payload, StandardCharsets.UTF_8)).getAsJsonObject().getAsJsonArray("items");
             for (JsonElement elm : items) {
                 JsonObject obj = elm.getAsJsonObject();
                 String itemUri = "spotify:" + obj.get("type").getAsString() + ":" + obj.get("identifier").getAsString();
@@ -822,8 +817,13 @@ public class StateWrapper implements DeviceStateHandler.Listener, DealerClient.M
     }
 
     private synchronized void performCollectionUpdate(@NotNull List<String> uris, boolean inCollection) {
-        for (String uri : uris)
-            tracksKeeper.updateMetadataFor(uri, "collection.in_collection", String.valueOf(inCollection));
+        if (uris.isEmpty()) return;
+        String val = String.valueOf(inCollection);
+        if (uris.size() == 1) {
+            tracksKeeper.updateMetadataFor(uris.get(0), "collection.in_collection", val);
+        } else {
+            tracksKeeper.updateMetadataForUris(new HashSet<>(uris), "collection.in_collection", val);
+        }
     }
 
     public int getContextSize() {
@@ -909,12 +909,34 @@ public class StateWrapper implements DeviceStateHandler.Listener, DealerClient.M
         return state.getPlayOrigin();
     }
 
+    @NotNull
+    List<ContextTrack> getQueueSnapshot() {
+        TracksKeeper tk = this.tracksKeeper;
+        if (tk == null) return Collections.emptyList();
+
+        synchronized (tk) {
+            int size = tk.tracks.size();
+            int idx = tk.getCurrentTrackIndex();
+            int prevEnd = Math.min(size, Math.max(0, idx));
+            int nextStart = Math.max(0, idx + 1);
+            int nextRemaining = Math.max(0, size - nextStart);
+            boolean hasCurrent = idx >= 0 && idx < size;
+            ArrayList<ContextTrack> list = new ArrayList<>(prevEnd + (hasCurrent ? 1 : 0) + tk.queue.size() + nextRemaining);
+            for (int i = 0; i < prevEnd; i++) list.add(tk.tracks.get(i));
+            if (hasCurrent) list.add(tk.tracks.get(idx));
+            list.addAll(tk.queue);
+            for (int i = nextStart; i < size; i++) list.add(tk.tracks.get(i));
+            return list;
+        }
+    }
+
     @Override
     public void close() {
         session.dealer().removeMessageListener(this);
 
         device.removeListener(this);
         device.close();
+        scheduler.shutdownNow();
     }
 
     public enum PreviousPlayable {
@@ -1111,19 +1133,47 @@ public class StateWrapper implements DeviceStateHandler.Listener, DealerClient.M
 
         synchronized void updateContext(@NotNull List<ContextPage> updatedPages) {
             List<ContextTrack> updatedTracks = ProtoUtils.join(updatedPages);
+            if (updatedTracks.isEmpty() || tracks.isEmpty()) return;
+
+            int size = tracks.size();
+            Map<String, Integer> uriToIndex = new HashMap<>(size * 2);
+            Map<ByteString, Integer> gidToIndex = null;
+            for (int i = 0; i < size; i++) {
+                ContextTrack t = tracks.get(i);
+                if (t.hasUri() && !t.getUri().isEmpty()) {
+                    uriToIndex.putIfAbsent(t.getUri(), i);
+                }
+            }
+
+            int currIdx = getCurrentTrackIndex();
             for (ContextTrack track : updatedTracks) {
-                int index = ProtoUtils.indexOfTrack(tracks, track);
-                if (index == -1) continue;
+                Integer idxObj = null;
+                if (track.hasUri() && !track.getUri().isEmpty()) {
+                    idxObj = uriToIndex.get(track.getUri());
+                } else if (track.hasGid() && !track.getGid().isEmpty()) {
+                    if (gidToIndex == null) {
+                        gidToIndex = new HashMap<>(size * 2);
+                        for (int i = 0; i < size; i++) {
+                            ContextTrack t = tracks.get(i);
+                            if (t.hasGid() && !t.getGid().isEmpty()) {
+                                gidToIndex.putIfAbsent(t.getGid(), i);
+                            }
+                        }
+                    }
+                    idxObj = gidToIndex.get(track.getGid());
+                }
+                if (idxObj == null) continue;
+                int index = idxObj;
 
                 ContextTrack.Builder builder = tracks.get(index).toBuilder();
                 ProtoUtils.copyOverMetadata(track, builder);
                 tracks.set(index, builder.build());
 
-                if (index == getCurrentTrackIndex()) {
+                if (index == currIdx) {
                     ProvidedTrack.Builder trackBuilder = state.getTrack().toBuilder();
                     ProtoUtils.copyOverMetadata(track, trackBuilder);
                     state.setTrack(trackBuilder.build());
-                    tracksKeeper.updateLikeDislike();
+                    updateLikeDislike();
                 }
             }
         }
@@ -1219,28 +1269,30 @@ public class StateWrapper implements DeviceStateHandler.Listener, DealerClient.M
                 int index = getCurrentTrackIndex();
                 ContextTrack.Builder current = tracks.get(index).toBuilder();
                 ProtoUtils.enrichTrack(current, track);
-                tracks.set(index, current.build());
-                state.setTrack(ProtoUtils.toProvidedTrack(current.build(), getContextUri()));
+                ContextTrack built = current.build();
+                tracks.set(index, built);
+                state.setTrack(ProtoUtils.toProvidedTrack(built, getContextUri()));
             }
         }
 
         synchronized void skipTo(@NotNull ContextTrack track) {
             if (!queue.isEmpty()) {
-                List<ContextTrack> queueCopy = new ArrayList<>(queue);
-
-                Iterator<ContextTrack> iterator = queue.iterator();
-                while (iterator.hasNext()) {
-                    if (ProtoUtils.trackEquals(iterator.next(), track)) {
-                        isPlayingQueue = true;
-                        updateState();
-                        return;
-                    } else {
-                        iterator.remove();
+                int foundIdx = -1;
+                int i = 0;
+                for (ContextTrack t : queue) {
+                    if (ProtoUtils.trackEquals(t, track)) {
+                        foundIdx = i;
+                        break;
                     }
+                    i++;
                 }
 
-                queue.clear();
-                queue.addAll(queueCopy);
+                if (foundIdx != -1) {
+                    for (int j = 0; j < foundIdx; j++) queue.removeFirst();
+                    isPlayingQueue = true;
+                    updateState();
+                    return;
+                }
             }
 
             for (int i = 0; i < tracks.size(); i++) {
@@ -1476,6 +1528,9 @@ public class StateWrapper implements DeviceStateHandler.Listener, DealerClient.M
                 }
             }
 
+            if (items.isEmpty()) return;
+
+            List<ContextTrack> toAdd = new ArrayList<>(items.size());
             for (int i = 0; i < items.size(); i++) {
                 Playlist4ApiProto.Item item = items.get(i);
                 PlayableId playable = PlayableId.fromUri(item.getUri());
@@ -1486,8 +1541,9 @@ public class StateWrapper implements DeviceStateHandler.Listener, DealerClient.M
                 if (playable.hasGid())
                     builder.setGid(ByteString.copyFrom(playable.getGid()));
 
-                tracks.add(i + from, builder.build());
+                toAdd.add(builder.build());
             }
+            tracks.addAll(from, toAdd);
 
             if (!isPlayingQueue && from <= getCurrentTrackIndex())
                 shiftCurrentTrackIndex(items.size());
@@ -1508,14 +1564,15 @@ public class StateWrapper implements DeviceStateHandler.Listener, DealerClient.M
                 }
             }
 
+            if (length <= 0) return;
+
             boolean removeCurrent = false;
             int curr = getCurrentTrackIndex();
             if (from <= curr && length + from > curr)
                 removeCurrent = true;
 
             ContextTrack current = tracks.get(curr);
-            for (int i = 0; i < length; i++)
-                tracks.remove(from);
+            tracks.subList(from, from + length).clear();
 
             if (!removeCurrent && from <= curr)
                 shiftCurrentTrackIndex(-length);
@@ -1536,30 +1593,42 @@ public class StateWrapper implements DeviceStateHandler.Listener, DealerClient.M
          * non-shuffled state.
          */
         void moveTracks(int from, int to, int length) {
-            if (from == to)
+            if (from == to || length <= 0)
                 return; // nothing to do
 
-            for (int counter = length; counter > 0; counter--) {
-                ContextTrack toMove = tracks.remove(from);
+            int curr = getCurrentTrackIndex();
+            if (from < to && to >= from + length) {
+                Collections.rotate(tracks.subList(from, to), -length);
+                if (curr >= from && curr < from + length) {
+                    shiftCurrentTrackIndex(to - from - length);
+                } else if (curr >= from + length && curr < to) {
+                    shiftCurrentTrackIndex(-length);
+                }
+            } else if (from > to) {
+                Collections.rotate(tracks.subList(to, from + length), length);
+                if (curr >= from && curr < from + length) {
+                    shiftCurrentTrackIndex(-(from - to));
+                } else if (curr >= to && curr < from) {
+                    shiftCurrentTrackIndex(length);
+                }
+            } else {
+                for (int counter = length; counter > 0; counter--) {
+                    ContextTrack toMove = tracks.remove(from);
+                    int newTo = to - (to > from ? 1 : 0);
+                    tracks.add(newTo, toMove);
 
-                // To index shifts by one if to > from
-                int newTo = to - (to > from ? 1 : 0);
+                    curr = getCurrentTrackIndex();
+                    if (from < curr && newTo >= curr)
+                        shiftCurrentTrackIndex(-1);
+                    else if (from > curr && newTo <= curr)
+                        shiftCurrentTrackIndex(1);
+                    else if (from == curr)
+                        shiftCurrentTrackIndex(newTo - curr);
 
-                tracks.add(newTo, toMove);
-
-                // Fix up the current track index
-                int curr = getCurrentTrackIndex();
-                if (from < curr && newTo >= curr)
-                    shiftCurrentTrackIndex(-1);
-                else if (from > curr && newTo <= curr)
-                    shiftCurrentTrackIndex(1);
-                else if (from == curr)
-                    shiftCurrentTrackIndex(newTo - curr);
-
-                // Set up for next iteration
-                if (from > to) {
-                    from++;
-                    to++;
+                    if (from > to) {
+                        from++;
+                        to++;
+                    }
                 }
             }
 
@@ -1577,6 +1646,15 @@ public class StateWrapper implements DeviceStateHandler.Listener, DealerClient.M
             if (index == -1) return;
 
             updateMetadataFor(index, key, value);
+        }
+
+        synchronized void updateMetadataForUris(@NotNull Set<String> uris, @NotNull String key, @NotNull String value) {
+            for (int i = 0, size = tracks.size(); i < size; i++) {
+                ContextTrack t = tracks.get(i);
+                if (t.hasUri() && uris.contains(t.getUri())) {
+                    updateMetadataFor(i, key, value);
+                }
+            }
         }
     }
 

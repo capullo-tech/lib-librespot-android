@@ -17,6 +17,8 @@
 package xyz.gianlu.librespot.player.crossfade;
 
 class LinearIncreasingInterpolator implements GainInterpolator {
+    static final LinearIncreasingInterpolator INSTANCE = new LinearIncreasingInterpolator();
+
     @Override
     public float interpolate(float x) {
         return x;

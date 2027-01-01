@@ -74,6 +74,14 @@ public class Packet {
         Unknown_0x0f(0x0f),
         Unknown_0x10(0x10);
 
+        private static final Type[] BY_VAL = new Type[256];
+
+        static {
+            for (Type t : values()) {
+                BY_VAL[t.val & 0xFF] = t;
+            }
+        }
+
         public final byte val;
 
         Type(int val) {
@@ -82,11 +90,7 @@ public class Packet {
 
         @Nullable
         public static Packet.Type parse(byte val) {
-            for (Type cmd : values())
-                if (cmd.val == val)
-                    return cmd;
-
-            return null;
+            return BY_VAL[val & 0xFF];
         }
 
         public static Packet.Type forMethod(@NotNull String method) {

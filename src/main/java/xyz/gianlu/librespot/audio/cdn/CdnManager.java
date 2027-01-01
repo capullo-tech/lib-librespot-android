@@ -42,10 +42,11 @@ import java.io.Closeable;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.ByteBuffer;
-import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -84,15 +85,17 @@ public class CdnManager implements Closeable {
     public CdnManager(@NotNull Session session) {
         this.session = session;
         this.fetchExecutor = new ThreadPoolExecutor(
-                4, 8, 60L, TimeUnit.SECONDS,
+                6, 6, 60L, TimeUnit.SECONDS,
                 new LinkedBlockingQueue<>(),
                 new NameThreadFactory(r -> "cdn-fetch-" + r.hashCode())
         );
         this.fetchExecutor.allowCoreThreadTimeOut(true);
 
+        // Bounded queue caps pending 128 KB off-heap DirectByteBuffers when flash I/O lags network.
+        // Excess cache writes reject cleanly and release their stage buffer in scheduleAsyncDirectCacheWrite.
         this.cacheWriteExecutor = new ThreadPoolExecutor(
                 1, 2, 60L, TimeUnit.SECONDS,
-                new LinkedBlockingQueue<>(),
+                new ArrayBlockingQueue<>(8),
                 new NameThreadFactory(r -> "cdn-cache-write-" + r.hashCode())
         );
         this.cacheWriteExecutor.allowCoreThreadTimeOut(true);
@@ -133,22 +136,6 @@ public class CdnManager implements Closeable {
     }
 
     @NotNull
-    private InputStream getHead(@NotNull ByteString fileId) throws IOException {
-        Response resp = session.client().newCall(new Request.Builder()
-                .get().url(session.getUserAttribute("head-files-url", "https://heads-fa.spotify.com/head/{file_id}").replace("{file_id}", Utils.bytesToHex(fileId).toLowerCase()))
-                .build()).execute();
-
-        if (resp.code() != 200)
-            throw new IOException(resp.code() + ": " + resp.message());
-
-        ResponseBody body = resp.body();
-        if (body == null)
-            throw new IOException("Response body is empty!");
-
-        return body.byteStream();
-    }
-
-    @NotNull
     public Streamer streamExternalEpisode(@NotNull Metadata.Episode episode, @NotNull HttpUrl externalUrl, @Nullable HaltListener haltListener) throws IOException, CdnException {
         return new Streamer(new StreamId(episode), SuperAudioFormat.MP3 /* Guaranteed */, new CdnUrl(null, externalUrl),
                 session.cache(), new NoopAudioDecrypt(), null, haltListener);
@@ -171,7 +158,7 @@ public class CdnManager implements Closeable {
      */
     @NotNull
     private HttpUrl getAudioUrl(@NotNull ByteString fileId) throws IOException, CdnException, TokenProvider.TokenException {
-        try (Response resp = session.api().send("GET", String.format("/storage-resolve/files/audio/interactive/%s", Utils.bytesToHex(fileId)), null, null)) {
+        try (Response resp = session.api().send("GET", "/storage-resolve/files/audio/interactive/" + Utils.bytesToHex(fileId), null, null)) {
             if (resp.code() != 200)
                 throw new IOException(resp.code() + ": " + resp.message());
 
@@ -220,10 +207,20 @@ public class CdnManager implements Closeable {
         }
     }
 
+    private static final class UrlState {
+        final HttpUrl url;
+        final long expiration;
+
+        UrlState(@NotNull HttpUrl url, long expiration) {
+            this.url = url;
+            this.expiration = expiration;
+        }
+    }
+
     private class CdnUrl {
+        private static final long RENEW_MARGIN_MS = TimeUnit.MINUTES.toMillis(5);
         private final ByteString fileId;
-        private long expiration;
-        private HttpUrl url;
+        private volatile UrlState state;
 
         CdnUrl(@Nullable ByteString fileId, @NotNull HttpUrl url) {
             this.fileId = fileId;
@@ -231,59 +228,61 @@ public class CdnManager implements Closeable {
         }
 
         @NotNull
-        synchronized HttpUrl url() throws CdnException {
-            if (expiration == -1) return url;
-
-            if (expiration <= System.currentTimeMillis() + TimeUnit.MINUTES.toMillis(5)) {
-                try {
-                    setUrl(getAudioUrl(fileId));
-                } catch (IOException | TokenProvider.TokenException ex) {
-                    throw new CdnException(ex);
-                }
+        HttpUrl url() throws CdnException {
+            UrlState s = state;
+            if (s.expiration == -1 || s.expiration > System.currentTimeMillis() + RENEW_MARGIN_MS) {
+                return s.url;
             }
 
-            return url;
+            synchronized (this) {
+                s = state;
+                if (s.expiration != -1 && s.expiration <= System.currentTimeMillis() + RENEW_MARGIN_MS) {
+                    try {
+                        setUrl(getAudioUrl(fileId));
+                    } catch (IOException | TokenProvider.TokenException ex) {
+                        throw new CdnException(ex);
+                    }
+                    s = state;
+                }
+                return s.url;
+            }
         }
 
         void setUrl(@NotNull HttpUrl url) {
-            this.url = url;
-
+            long exp = -1;
             if (fileId != null) {
                 String tokenStr = url.queryParameter("__token__");
                 if (tokenStr != null && !tokenStr.isEmpty()) {
-                    Long expireAt = null;
-                    String[] split = tokenStr.split("~");
-                    for (String str : split) {
-                        int i = str.indexOf('=');
-                        if (i == -1) continue;
-
-                        if (str.substring(0, i).equals("exp")) {
-                            expireAt = Long.parseLong(str.substring(i + 1));
+                    long expireAt = -1;
+                    int pos = 0;
+                    int len = tokenStr.length();
+                    while (pos < len) {
+                        int tilde = tokenStr.indexOf('~', pos);
+                        int end = tilde == -1 ? len : tilde;
+                        int eq = tokenStr.indexOf('=', pos);
+                        if (eq > pos && eq < end && (eq - pos) == 3 && tokenStr.regionMatches(pos, "exp", 0, 3)) {
+                            expireAt = Long.parseLong(tokenStr.substring(eq + 1, end));
                             break;
                         }
+                        pos = end + 1;
                     }
 
-                    if (expireAt == null) {
-                        expiration = -1;
-                        LOGGER.warn("Invalid __token__ in CDN url: " + url);
-                        return;
+                    if (expireAt == -1) {
+                        LOGGER.warn("Invalid __token__ in CDN url: {}", url);
+                    } else {
+                        exp = expireAt * 1000L;
                     }
-
-                    expiration = expireAt * 1000;
-                } else {
+                } else if (url.querySize() > 0) {
                     String param = url.queryParameterName(0);
                     int i = param.indexOf('_');
                     if (i == -1) {
-                        expiration = -1;
-                        LOGGER.warn("Couldn't extract expiration, invalid parameter in CDN url: " + url);
-                        return;
+                        LOGGER.warn("Couldn't extract expiration, invalid parameter in CDN url: {}", url);
+                    } else {
+                        exp = Long.parseLong(param.substring(0, i)) * 1000L;
                     }
-
-                    expiration = Long.parseLong(param.substring(0, i)) * 1000;
                 }
-            } else {
-                expiration = -1;
             }
+            this.state = new UrlState(url, exp);
         }
     }
 
@@ -306,7 +305,8 @@ public class CdnManager implements Closeable {
         private final AtomicInteger nativeStoreState = new AtomicInteger(0);
         private final Object nativeStoreCloseMonitor = new Object();
         private volatile long nativeStoreHandle = 0;
-        private final ArrayList<ByteBuffer> slabViews = new ArrayList<>(40);
+        private final Object slabViewsLock = new Object();
+        private volatile ByteBuffer[] slabViews = new ByteBuffer[48];
 
         // Pure-Java fallback chunk state (null when useNativeStore == true)
         private final byte[][] buffer;
@@ -499,22 +499,29 @@ public class CdnManager implements Closeable {
                     }
                 }
             }
-            synchronized (slabViews) {
-                slabViews.clear();
+            synchronized (slabViewsLock) {
+                Arrays.fill(slabViews, null);
             }
         }
 
         @Nullable
         private ByteBuffer getSlabBuffer(long handle, int slabId) {
             if (slabId < 0) return null;
-            synchronized (slabViews) {
-                while (slabViews.size() <= slabId) {
-                    slabViews.add(null);
+            ByteBuffer[] arr = slabViews;
+            if (slabId < arr.length) {
+                ByteBuffer view = arr[slabId];
+                if (view != null) return view;
+            }
+            synchronized (slabViewsLock) {
+                arr = slabViews;
+                if (slabId >= arr.length) {
+                    arr = Arrays.copyOf(arr, Math.max(slabId + 1, arr.length * 2));
+                    slabViews = arr;
                 }
-                ByteBuffer view = slabViews.get(slabId);
+                ByteBuffer view = arr[slabId];
                 if (view == null) {
                     view = NativeDecoders.nativeChunkStoreGetSlabBuffer(handle, slabId);
-                    slabViews.set(slabId, view);
+                    arr[slabId] = view;
                 }
                 return view;
             }
@@ -695,7 +702,9 @@ public class CdnManager implements Closeable {
         public void writeChunk(@NotNull byte[] chunk, int chunkIndex, boolean cached) throws IOException {
             if (internalStream.isClosed()) return;
 
-            LOGGER.trace("Chunk {}/{} completed, cached: {}, stream: {}", chunkIndex, chunks, cached, describe());
+            if (LOGGER.isTraceEnabled()) {
+                LOGGER.trace("Chunk {}/{} completed, cached: {}, stream: {}", chunkIndex, chunks, cached, describe());
+            }
 
             if (useNativeStore) {
                 ByteBuffer stageBuf = acquireStageBuffer();
@@ -749,14 +758,20 @@ public class CdnManager implements Closeable {
             return audioDecrypt.decryptTimeMs();
         }
 
+        private int expectedChunkLength(int index) {
+            int rem = size - index * CHUNK_SIZE;
+            return Math.min(CHUNK_SIZE, Math.max(rem, 0));
+        }
+
         private void requestChunk(int index) {
             if (internalStream.isClosed()) return;
 
+            int expectedLen = expectedChunkLength(index);
             if (tryAcquireCacheOp()) {
                 try {
-                    if (cacheHandler.hasChunk(index)) {
+                    if (cacheHandler.hasChunk(index, expectedLen)) {
                         if (useNativeStore) {
-                            if (readCachedChunkDirectlyIntoStore(index)) {
+                            if (readCachedChunkDirectlyIntoStore(index, expectedLen)) {
                                 return;
                             }
                         } else {
@@ -775,12 +790,17 @@ public class CdnManager implements Closeable {
             if (internalStream.isClosed()) return;
 
             if (useNativeStore) {
+                if (cacheHandler == null) {
+                    // Uncached fast path: download straight into native slab and decrypt in-place (zero staging copy).
+                    requestNetworkChunkDirectlyIntoStore(index);
+                    return;
+                }
                 ByteBuffer stageBuf = acquireStageBuffer();
                 boolean handedOff = false;
                 try {
-                    DirectInternalResponse resp = requestDirect(index, stageBuf);
+                    int len = requestDirectLength(index, stageBuf);
                     handedOff = true;
-                    writeDirectChunk(stageBuf, resp.length, index, false);
+                    writeDirectChunk(stageBuf, len, index, false);
                 } catch (IOException | CdnException ex) {
                     if (!handedOff) releaseStageBuffer(stageBuf);
                     if (internalStream.isClosed()) return;
@@ -800,10 +820,40 @@ public class CdnManager implements Closeable {
             }
         }
 
+        private void requestNetworkChunkDirectlyIntoStore(int index) {
+            long handle = acquireStoreHandle();
+            if (handle == 0) return;
+            int slabId = -1;
+            try {
+                slabId = NativeDecoders.nativeChunkStoreAcquireSlab(handle);
+                if (slabId < 0) {
+                    throw new IOException("Failed acquiring native chunk slab for chunk " + index);
+                }
+                ByteBuffer slabBuf = getSlabBuffer(handle, slabId);
+                if (slabBuf == null) {
+                    throw new IOException("Failed mapping native chunk slab " + slabId);
+                }
+                int len = requestDirectLength(index, slabBuf);
+                audioDecrypt.decryptChunkDirect(index, slabBuf, slabBuf, len);
+                int publishedSlabId = slabId;
+                slabId = -1;
+                internalStream.publishNativeChunk(index, publishedSlabId, len, false);
+            } catch (IOException | CdnException ex) {
+                if (internalStream.isClosed()) return;
+                LOGGER.error("Failed requesting chunk from network, index: {}", index, ex);
+                internalStream.notifyChunkError(index, new AbsChunkedInputStream.ChunkException(ex));
+            } finally {
+                if (slabId >= 0) {
+                    NativeDecoders.nativeChunkStoreReleaseSlab(handle, slabId);
+                }
+                releaseStoreHandle();
+            }
+        }
+
         /**
          * Zero-copy cache hit fast path: POSIX pread -> native slab -> in-place AES-CTR -> publish.
          */
-        private boolean readCachedChunkDirectlyIntoStore(int index) throws IOException, CacheManager.BadChunkHashException {
+        private boolean readCachedChunkDirectlyIntoStore(int index, int expectedLen) throws IOException, CacheManager.BadChunkHashException {
             long handle = acquireStoreHandle();
             if (handle == 0) return false;
             int slabId = -1;
@@ -813,7 +863,7 @@ public class CdnManager implements Closeable {
                 ByteBuffer slabBuf = getSlabBuffer(handle, slabId);
                 if (slabBuf == null) return false;
 
-                int readLen = cacheHandler.readChunkDirect(index, slabBuf);
+                int readLen = cacheHandler.readChunkDirect(index, slabBuf, expectedLen);
                 audioDecrypt.decryptChunkDirect(index, slabBuf, slabBuf, readLen);
 
                 int publishedSlabId = slabId;
@@ -825,6 +875,33 @@ public class CdnManager implements Closeable {
                     NativeDecoders.nativeChunkStoreReleaseSlab(handle, slabId);
                 }
                 releaseStoreHandle();
+            }
+        }
+
+        private int requestDirectLength(int chunk, @NotNull ByteBuffer dst) throws IOException, CdnException {
+            int rangeStart = CHUNK_SIZE * chunk;
+            int rangeEnd = (chunk + 1) * CHUNK_SIZE - 1;
+            try (Response resp = session.client().newCall(new Request.Builder().get().url(cdnUrl.url())
+                    .header("Range", "bytes=" + rangeStart + "-" + rangeEnd)
+                    .build()).execute()) {
+
+                if (resp.code() != 206)
+                    throw new IOException(resp.code() + ": " + resp.message());
+
+                ResponseBody body = resp.body();
+                if (body == null)
+                    throw new IOException("Response body is empty!");
+
+                BufferedSource source = body.source();
+                dst.clear();
+                int total = 0;
+                while (dst.hasRemaining()) {
+                    int n = source.read(dst);
+                    if (n == -1) break;
+                    total += n;
+                }
+                dst.flip();
+                return total;
             }
         }
 

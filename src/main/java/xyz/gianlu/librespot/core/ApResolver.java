@@ -44,8 +44,7 @@ public final class ApResolver {
     private static final Logger LOGGER = LoggerFactory.getLogger(ApResolver.class);
 
     private final OkHttpClient client;
-    private final Map<String, List<String>> pool = new HashMap<>(3);
-    private volatile boolean poolReady = false;
+    private volatile Map<String, List<String>> pool = Collections.emptyMap();
 
     public ApResolver(OkHttpClient client) throws IOException {
         this.client = client;
@@ -53,29 +52,29 @@ public final class ApResolver {
     }
 
     private void fillPool() throws IOException {
-        request("accesspoint", "dealer", "spclient");
+        request("accesspoint", "dealer");
     }
 
     public void refreshPool() throws IOException {
-        poolReady = false;
-        pool.clear();
         fillPool();
     }
 
     @NotNull
     private static List<String> getUrls(@NotNull JsonObject body, @NotNull String type) {
         JsonArray aps = body.getAsJsonArray(type);
+        if (aps == null) return Collections.emptyList();
         List<String> list = new ArrayList<>(aps.size());
         for (JsonElement ap : aps) list.add(ap.getAsString());
-        return list;
+        return Collections.unmodifiableList(list);
     }
 
     private void request(@NotNull String... types) throws IOException {
         if (types.length == 0) throw new IllegalArgumentException();
 
-        StringBuilder url = new StringBuilder(BASE_URL + "?");
+        StringBuilder url = new StringBuilder(BASE_URL.length() + 32);
+        url.append(BASE_URL).append('?');
         for (int i = 0; i < types.length; i++) {
-            if (i != 0) url.append("&");
+            if (i != 0) url.append('&');
             url.append("type=").append(types[i]);
         }
 
@@ -86,36 +85,17 @@ public final class ApResolver {
             ResponseBody body = response.body();
             if (body == null) throw new IOException("No body");
             JsonObject obj = JsonParser.parseReader(body.charStream()).getAsJsonObject();
-            HashMap<String, List<String>> map = new HashMap<>();
+            Map<String, List<String>> nextPool = new HashMap<>(types.length * 2);
             for (String type : types)
-                map.put(type, getUrls(obj, type));
+                nextPool.put(type, getUrls(obj, type));
 
-            synchronized (pool) {
-                pool.putAll(map);
-                poolReady = true;
-                pool.notifyAll();
-            }
-
-            LOGGER.info("Loaded aps into pool: " + pool);
-        }
-    }
-
-    private void waitForPool() {
-        if (!poolReady) {
-            synchronized (pool) {
-                try {
-                    pool.wait();
-                } catch (InterruptedException ex) {
-                    throw new IllegalStateException(ex);
-                }
-            }
+            this.pool = Collections.unmodifiableMap(nextPool);
+            LOGGER.info("Loaded aps into pool: {}", nextPool);
         }
     }
 
     @NotNull
     private String getRandomOf(@NotNull String type) {
-        waitForPool();
-
         List<String> urls = pool.get(type);
         if (urls == null || urls.isEmpty()) throw new IllegalStateException();
         return urls.get(ThreadLocalRandom.current().nextInt(urls.size()));
@@ -143,15 +123,9 @@ public final class ApResolver {
      */
     @NotNull
     public List<String> getAccesspoints() {
-        waitForPool();
-
-        List<String> urls;
-        synchronized (pool) {
-            List<String> aps = pool.get("accesspoint");
-            if (aps == null || aps.isEmpty()) throw new IllegalStateException();
-            urls = new ArrayList<>(aps);
-        }
-
+        List<String> aps = pool.get("accesspoint");
+        if (aps == null || aps.isEmpty()) throw new IllegalStateException();
+        List<String> urls = new ArrayList<>(aps);
         Collections.shuffle(urls, ThreadLocalRandom.current());
         return urls;
     }

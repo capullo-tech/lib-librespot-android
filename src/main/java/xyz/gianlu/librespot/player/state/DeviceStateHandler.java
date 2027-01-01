@@ -28,7 +28,7 @@ import org.jetbrains.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import xyz.gianlu.librespot.Version;
-import xyz.gianlu.librespot.common.AsyncWorker;
+import xyz.gianlu.librespot.common.NameThreadFactory;
 import xyz.gianlu.librespot.common.ProtoUtils;
 import xyz.gianlu.librespot.common.Utils;
 import xyz.gianlu.librespot.core.Session;
@@ -44,31 +44,41 @@ import java.io.IOException;
 import java.io.UnsupportedEncodingException;
 import java.net.URLDecoder;
 import java.util.*;
-import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * @author Gianlu
  */
 public final class DeviceStateHandler implements Closeable, DealerClient.MessageListener, DealerClient.RequestListener {
     private static final Logger LOGGER = LoggerFactory.getLogger(DeviceStateHandler.class);
+    private static final long MIN_PUT_STATE_INTERVAL_MS = 400L;
 
     private final Session session;
     private final Connect.DeviceInfo.Builder deviceInfo;
-    private final List<Listener> listeners = Collections.synchronizedList(new ArrayList<>());
+    private Connect.DeviceInfo cachedDeviceInfo;
+    private final List<Listener> listeners = new CopyOnWriteArrayList<>();
     private final Connect.PutStateRequest.Builder putState;
-    private final AsyncWorker<Connect.PutStateRequest> putStateWorker;
+    private final ExecutorService putStateExecutor;
+    private final AtomicReference<Connect.PutStateRequest> pendingPutState = new AtomicReference<>();
+    private final Runnable drainPutState = this::drainPutState;
+    private long nextAllowedPutAtMs = 0L;
     private volatile String connectionId = null;
     private volatile boolean closing = false;
-    private String lastCommandSentByDeviceId;
+    private volatile String lastCommandSentByDeviceId;
 
     public DeviceStateHandler(@NotNull Session session, @NotNull PlayerConfiguration conf) {
         this.session = session;
         this.deviceInfo = initializeDeviceInfo(session, conf);
-        this.putStateWorker = new AsyncWorker<>("put-state-worker", this::putConnectState);
+        this.cachedDeviceInfo = this.deviceInfo.build();
+        ThreadPoolExecutor exec = new ThreadPoolExecutor(1, 1, 60L, TimeUnit.SECONDS,
+                new LinkedBlockingQueue<>(), new NameThreadFactory(r -> "put-state-worker-" + r.hashCode()));
+        exec.allowCoreThreadTimeOut(true);
+        this.putStateExecutor = exec;
         this.putState = Connect.PutStateRequest.newBuilder()
                 .setMemberType(Connect.MemberType.CONNECT_STATE)
                 .setDevice(Connect.Device.newBuilder()
-                        .setDeviceInfo(deviceInfo)
+                        .setDeviceInfo(cachedDeviceInfo)
                         .build());
 
         session.dealer().addMessageListener(this, "hm://pusher/v1/connections/", "hm://connect-state/v1/connect/volume", "hm://connect-state/v1/cluster");
@@ -106,7 +116,7 @@ public final class DeviceStateHandler implements Closeable, DealerClient.Message
     }
 
     private void notifyReady() {
-        for (Listener listener : new ArrayList<>(listeners))
+        for (Listener listener : listeners)
             listener.ready();
     }
 
@@ -116,7 +126,7 @@ public final class DeviceStateHandler implements Closeable, DealerClient.Message
             return;
         }
 
-        for (Listener listener : new ArrayList<>(listeners)) {
+        for (Listener listener : listeners) {
             try {
                 listener.command(endpoint, data);
             } catch (InvalidProtocolBufferException ex) {
@@ -126,24 +136,31 @@ public final class DeviceStateHandler implements Closeable, DealerClient.Message
     }
 
     private void notifyVolumeChange() {
-        for (Listener listener : new ArrayList<>(listeners))
+        for (Listener listener : listeners)
             listener.volumeChanged();
     }
 
     private void notifyNotActive() {
-        for (Listener listener : new ArrayList<>(listeners))
+        for (Listener listener : listeners)
             listener.notActive();
     }
 
-    private synchronized void updateConnectionId(@NotNull String newer) {
+    private void updateConnectionId(@NotNull String newer) {
         try {
             newer = URLDecoder.decode(newer, "UTF-8");
         } catch (UnsupportedEncodingException ignored) {
         }
 
-        if (connectionId == null || !connectionId.equals(newer)) {
-            connectionId = newer;
-            LOGGER.debug("Updated Spotify-Connection-Id: " + connectionId);
+        boolean changed;
+        synchronized (this) {
+            changed = (connectionId == null || !connectionId.equals(newer));
+            if (changed) {
+                connectionId = newer;
+            }
+        }
+
+        if (changed) {
+            LOGGER.debug("Updated Spotify-Connection-Id: {}", newer);
             notifyReady();
         }
     }
@@ -181,7 +198,7 @@ public final class DeviceStateHandler implements Closeable, DealerClient.Message
     }
 
     @Nullable
-    public synchronized String getLastCommandSentByDeviceId() {
+    public String getLastCommandSentByDeviceId() {
         return lastCommandSentByDeviceId;
     }
 
@@ -225,15 +242,47 @@ public final class DeviceStateHandler implements Closeable, DealerClient.Message
 
         putState.setPutStateReason(reason)
                 .setClientSideTimestamp(timestamp)
-                .setDevice(putState.getDevice().toBuilder()
-                        .setDeviceInfo(deviceInfo)
+                .setDevice(Connect.Device.newBuilder()
+                        .setDeviceInfo(cachedDeviceInfo)
                         .setPlayerState(state)
                         .build());
 
-        try {
-            putStateWorker.submit(putState.build());
-        } catch (RejectedExecutionException ex) {
-            if (!closing) LOGGER.error("Failed to submit update state task.", ex);
+        Connect.PutStateRequest req = putState.build();
+        if (pendingPutState.getAndSet(req) == null && !closing) {
+            try {
+                putStateExecutor.execute(drainPutState);
+            } catch (RejectedExecutionException ex) {
+                if (!closing) LOGGER.error("Failed to submit update state task.", ex);
+            }
+        }
+    }
+
+    private void drainPutState() {
+        while (!closing) {
+            Connect.PutStateRequest req = pendingPutState.get();
+            if (req == null) return;
+
+            long waitMs = nextAllowedPutAtMs - System.currentTimeMillis();
+            if (waitMs > 0) {
+                try {
+                    Thread.sleep(Math.min(waitMs, 5000L));
+                } catch (InterruptedException ex) {
+                    return;
+                }
+                if (closing) return;
+            }
+
+            req = pendingPutState.getAndSet(null);
+            if (req == null) return;
+
+            long retryAfterMs = putConnectState(req);
+            long now = System.currentTimeMillis();
+            if (retryAfterMs > 0) {
+                nextAllowedPutAtMs = now + retryAfterMs;
+                pendingPutState.compareAndSet(null, req);
+            } else {
+                nextAllowedPutAtMs = now + MIN_PUT_STATE_INTERVAL_MS;
+            }
         }
     }
 
@@ -244,6 +293,7 @@ public final class DeviceStateHandler implements Closeable, DealerClient.Message
     public void setVolume(int val) {
         synchronized (this) {
             deviceInfo.setVolume(val);
+            cachedDeviceInfo = deviceInfo.build();
         }
 
         notifyVolumeChange();
@@ -253,11 +303,12 @@ public final class DeviceStateHandler implements Closeable, DealerClient.Message
     @Override
     public void close() {
         closing = true;
+        pendingPutState.set(null);
 
         session.dealer().removeMessageListener(this);
         session.dealer().removeRequestListener(this);
 
-        putStateWorker.close();
+        putStateExecutor.shutdownNow();
         listeners.clear();
     }
 
@@ -266,18 +317,22 @@ public final class DeviceStateHandler implements Closeable, DealerClient.Message
      *
      * @param req The {@link Connect.PutStateRequest}
      */
-    private void putConnectState(@NotNull Connect.PutStateRequest req) {
+    private long putConnectState(@NotNull Connect.PutStateRequest req) {
         try {
-            session.api().putConnectState(connectionId, req);
-            if (LOGGER.isTraceEnabled()) {
-                LOGGER.info("Put state. {ts: {}, connId: {}, reason: {}, request: {}}", req.getClientSideTimestamp(),
-                        Utils.truncateMiddle(connectionId, 10), req.getPutStateReason(), req);
-            } else {
-                LOGGER.info("Put state. {ts: {}, connId: {}, reason: {}}", req.getClientSideTimestamp(),
-                        Utils.truncateMiddle(connectionId, 10), req.getPutStateReason());
+            long retryAfterMs = session.api().putConnectStateWithRetryAfter(connectionId, req);
+            if (retryAfterMs == 0L) {
+                if (LOGGER.isTraceEnabled()) {
+                    LOGGER.info("Put state. {ts: {}, connId: {}, reason: {}, request: {}}", req.getClientSideTimestamp(),
+                            Utils.truncateMiddle(connectionId, 10), req.getPutStateReason(), req);
+                } else {
+                    LOGGER.info("Put state. {ts: {}, connId: {}, reason: {}}", req.getClientSideTimestamp(),
+                            Utils.truncateMiddle(connectionId, 10), req.getPutStateReason());
+                }
             }
+            return retryAfterMs;
         } catch (IOException | TokenProvider.TokenException ex) {
             LOGGER.error("Failed updating state.", ex);
+            return 0L;
         }
     }
 
@@ -295,11 +350,23 @@ public final class DeviceStateHandler implements Closeable, DealerClient.Message
 
         @NotNull
         public static Endpoint parse(@NotNull String value) {
-            for (Endpoint e : values())
-                if (e.val.equals(value))
-                    return e;
-
-            throw new IllegalArgumentException("Unknown endpoint for " + value);
+            switch (value) {
+                case "play": return Play;
+                case "pause": return Pause;
+                case "resume": return Resume;
+                case "seek_to": return SeekTo;
+                case "skip_next": return SkipNext;
+                case "skip_prev": return SkipPrev;
+                case "set_shuffling_context": return SetShufflingContext;
+                case "set_repeating_context": return SetRepeatingContext;
+                case "set_repeating_track": return SetRepeatingTrack;
+                case "update_context": return UpdateContext;
+                case "set_queue": return SetQueue;
+                case "add_to_queue": return AddToQueue;
+                case "transfer": return Transfer;
+                default:
+                    throw new IllegalArgumentException("Unknown endpoint for " + value);
+            }
         }
     }
 

@@ -18,6 +18,8 @@ package xyz.gianlu.librespot;
 
 import org.jetbrains.annotations.NotNull;
 
+import java.util.Locale;
+
 import static com.spotify.Keyexchange.*;
 
 /**
@@ -25,24 +27,39 @@ import static com.spotify.Keyexchange.*;
  */
 public class Version {
     private static final String VERSION;
-    private static final String OS = System.getProperty("os.name").toLowerCase();
+    private static final String VERSION_STRING;
+    private static final String OS;
+    private static final Platform PLATFORM;
+    private static final BuildInfo STANDARD_BUILD_INFO;
 
     static {
-        Package pkg = Package.getPackage("xyz.gianlu.librespot");
-        String version = pkg.getImplementationVersion();
-        if (version == null) version = pkg.getSpecificationVersion();
-        if (version != null) VERSION = version;
-        else VERSION = "0.3.0";
+        String osName = System.getProperty("os.name");
+        OS = osName != null ? osName.toLowerCase(Locale.ROOT) : "linux";
+
+        Package pkg = Version.class.getPackage();
+        String version = pkg != null ? pkg.getImplementationVersion() : null;
+        if (version == null && pkg != null) version = pkg.getSpecificationVersion();
+        VERSION = version != null ? version : "0.3.0";
+        VERSION_STRING = "librespot-java " + VERSION;
+
+        if (OS.contains("win"))
+            PLATFORM = Platform.PLATFORM_WIN32_X86;
+        else if (OS.contains("mac"))
+            PLATFORM = Platform.PLATFORM_OSX_X86;
+        else
+            PLATFORM = Platform.PLATFORM_LINUX_X86;
+
+        STANDARD_BUILD_INFO = BuildInfo.newBuilder()
+                .setProduct(Product.PRODUCT_CLIENT)
+                .addProductFlags(ProductFlags.PRODUCT_FLAG_NONE)
+                .setPlatform(PLATFORM)
+                .setVersion(127700358)
+                .build();
     }
 
     @NotNull
     public static Platform platform() {
-        if (OS.contains("win"))
-            return Platform.PLATFORM_WIN32_X86;
-        else if (OS.contains("mac"))
-            return Platform.PLATFORM_OSX_X86;
-        else
-            return Platform.PLATFORM_LINUX_X86;
+        return PLATFORM;
     }
 
     @NotNull
@@ -52,12 +69,12 @@ public class Version {
 
     @NotNull
     public static String versionString() {
-        return "librespot-java " + VERSION;
+        return VERSION_STRING;
     }
 
     @NotNull
     public static String systemInfoString() {
-        return versionString() + "; Java " + System.getProperty("java.version") + "; " + System.getProperty("os.name");
+        return VERSION_STRING + "; Java " + System.getProperty("java.version") + "; " + System.getProperty("os.name");
     }
 
     /**
@@ -65,11 +82,6 @@ public class Version {
      */
     @NotNull
     public static BuildInfo standardBuildInfo() {
-        return BuildInfo.newBuilder()
-                .setProduct(Product.PRODUCT_CLIENT)
-                .addProductFlags(ProductFlags.PRODUCT_FLAG_NONE)
-                .setPlatform(Version.platform())
-                .setVersion(127700358)
-                .build();
+        return STANDARD_BUILD_INFO;
     }
 }
