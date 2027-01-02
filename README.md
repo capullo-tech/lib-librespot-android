@@ -1,23 +1,15 @@
 # lib-librespot-android
+
 [![](https://jitpack.io/v/capullo-tech/lib-librespot-android.svg)](https://jitpack.io/#capullo-tech/lib-librespot-android)
 [![Platform](https://img.shields.io/badge/Platform-Android-green.svg)](https://developer.android.com/guide/)
-![API](https://img.shields.io/badge/Min%20API-23-green)
-![API](https://img.shields.io/badge/Compiled%20API-36-green)
+![Min API](https://img.shields.io/badge/Min%20API-23-green)
+![Compile API](https://img.shields.io/badge/Compile%20API-36-green)
 
-An Android-ready packaging of the [librespot-java](https://github.com/librespot-org/librespot-java) core — the open-source Spotify client library — as a single Android library module. Provides `Session`, `Player`, mercury, dealer, the audio pipeline (CDN fetch, AES audio-key decryption, Vorbis/MP3 decoding), metadata types, and the `com.spotify.*` protobuf-generated classes.
+An Android port of [librespot-java](https://github.com/librespot-org/librespot-java) packaged as a single Gradle library module. It handles Spotify sessions, Connect playback, and streaming audio with built-in native C/C++ decoders (Vorbis, MP3, FLAC, and AAC).
 
-This repo is exactly one library module at its root: it opens directly in Android Studio, publishes to Maven via `maven-publish`, and can be dropped into another Gradle build as a git submodule (`include(":lib-librespot-android")`).
+## Installation
 
-## Provenance
-
-Snapshot of [capullo-tech/librespot-java](https://github.com/capullo-tech/librespot-java), branch `dev-jsp`, commit `5eee2170`. The upstream Maven modules `lib`, `player`, `decoder-api`, `sink-api`, and `dacp` were flattened into this single module; the desktop-only `sink` and `api` modules, tests, and Maven scaffolding were dropped.
-
-Divergences from upstream `dev-jsp`:
-
-- `player/state/DeviceStateHandler.java`: tolerate a null `connectionId` in `updateState` (skip the put-state update instead of throwing `IllegalStateException`) — hardens against a dropped `connection_id` dealer message racing player startup.
-- CLI-only classes removed: `ZeroconfServer`, `player/Main`, `player/FileConfiguration`, `player/ShellEvents`, plus `default.toml` / `log4j2.xml` resources. Android apps drive `Session`/`Player` programmatically; the `com.sun.net.httpserver` compile stubs remain because `core/OAuth` (referenced by `Session`) needs them.
-
-## Installation (JitPack)
+Add JitPack to your `settings.gradle.kts` and include the library:
 
 ```kotlin
 dependencyResolutionManagement {
@@ -33,38 +25,35 @@ dependencies {
 }
 ```
 
-The AAR is published with a sources jar. Releases before `0.3.0` were published from a multi-module layout that also contained Android adapter modules (`librespot-android-sink`, `-decoder`, `-decoder-tremolo`, `-zeroconf-server`); those tags remain available on JitPack but the adapters are no longer maintained here — most apps are better served implementing the `SinkOutput` / `Decoder` SPIs directly (see `player.mixing.output.SinkOutput` and `player.decoders.Decoder`).
+You can also include this repository directly as a git submodule (`include(":lib-librespot-android")`).
 
 ## Usage
 
+Create a `Session` and pass it to `Player` along with your `SinkOutput` implementation (for example, backed by Android's `AudioTrack`):
+
 ```java
-Session.Configuration conf = new Session.Configuration.Builder()
+Session.Configuration sessionConfig = new Session.Configuration.Builder()
         .setStoreCredentials(true)
         .setStoredCredentialsFile(new File(getFilesDir(), "credentials.json"))
         .setCacheEnabled(false)
         .build();
 
-Session session = new Session.Builder(conf)
+Session session = new Session.Builder(sessionConfig)
         .setPreferredLocale(Locale.getDefault().getLanguage())
         .setDeviceType(Connect.DeviceType.SMARTPHONE)
         .setDeviceName("my-app")
-        .blob(username, decryptedBlob) // Spotify Connect zeroconf pairing
+        .blob(username, decryptedBlob)
         .create();
 
-PlayerConfiguration configuration = new PlayerConfiguration.Builder()
-        .setOutput(PlayerConfiguration.AudioOutput.CUSTOM)
-        .setOutputClass(MySinkOutput.class.getName()) // your SinkOutput implementation
+PlayerConfiguration playerConfig = new PlayerConfiguration.Builder()
+        .setOutputClass(MySinkOutput.class.getName())
         .build();
 
-Player player = new Player(configuration, session);
+Player player = new Player(playerConfig, session);
 ```
 
-For a full production integration (zeroconf pairing via NSD, `AudioTrack` sink, `MediaCodec` decoder, androidx.media2 bridge), see [Jetispot](https://github.com/capullo-tech/Jetispot), which consumes this repo as a git submodule.
-
-## Credits
-
-- [librespot-java](https://github.com/librespot-org/librespot-java) — the upstream Java implementation (devgianlu), vendored from the [capullo-tech](https://github.com/capullo-tech/librespot-java) fork
+See [Jetispot](https://github.com/capullo-tech/Jetispot) for a complete Android integration example.
 
 ## License
 
-[Apache License 2.0](LICENSE)
+Based on [librespot-java](https://github.com/librespot-org/librespot-java) (via the [capullo-tech](https://github.com/capullo-tech/librespot-java) fork). Licensed under the [Apache License 2.0](LICENSE).
